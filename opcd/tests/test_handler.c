@@ -3240,6 +3240,41 @@ int main(void)
             ASSERT(!st.ip_list_staging_active,
                    "#216 async/shape: no flow is open after the completion");
 
+            /* #218: a bad-length SetIpConfigList datagram from the owner
+             * discards the trailing flow of an in-flight write as well. */
+            init_state(&st, OPC_PASSWORD_DEFAULT);
+            st.udp_fd      = srv;
+            st.store_async = sa;
+            (void)do_login(&st, LOOP, OPC_PASSWORD_DEFAULT);
+            zfn   = opc_set_ip_config_list_req_pack(zf, sizeof zf, 95, &zq);
+            zrlen = -1;
+            zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
+            ASSERT(zdrc == 0 && zrlen == 0 && st.pending_ip_staging_active,
+                   "#218 async: write in flight with a trailing open flow");
+            ASSERT(opcd_intake_frame_len(zf, (size_t)zfn - 10) == 0,
+                   "#218 async: the truncated datagram is a bad-length one");
+            opcd_reject_bad_length(&st, zf, (size_t)zfn - 10, LOOP, cli_port);
+            ASSERT(!st.pending_ip_staging_active,
+                   "#218 async: the owner's bad-length SetIpConfigList datagram discards the in-flight write's trailing flow");
+            ASSERT(wait_fd_readable(cli, 1000) == 0, "#218 async: the owner is answered");
+            {
+                uint16_t bres = 0, berr = 0;
+                zrn = recv(cli, zrx, sizeof zrx, 0);
+                ASSERT(zrn == 68 &&
+                       opc_simple_ack_unpack(zrx, (size_t)zrn, OPC_REQ_SET_IP_CONFIG_LIST,
+                                             &bres, &berr) == 0 &&
+                       bres == OPC_RESULT_NG && berr == OPC_ERR_PACKET_SIZE,
+                       "#218 async: the bad-length datagram is answered NG 0x0003");
+            }
+            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0,
+                   "#218 async: in-flight write completed");
+            opcd_store_async_on_ready(&st);
+            ASSERT(wait_fd_readable(cli, 5000) == 0, "#218 async: the original's ack arrived");
+            zrn = recv(cli, zrx, sizeof zrx, 0);
+            ASSERT(zrn > 0 && st.ip_list.present[2] && !st.ip_list.present[3] &&
+                   !st.ip_list_staging_active,
+                   "#218 async: the committed list is the in-flight one and no flow is open");
+
             /* the clear's write FAILS: the committed list keeps slot 2, so the
              * deferred decision arms the reserved change from the committed
              * entry — the VHL's NG/NVRAM ack and what the device does agree
@@ -4471,8 +4506,9 @@ int main(void)
                    "#216: a 0-entry request never empties the list");
         }
 
-        /* a frame answered NG for its SHAPE (0x0017; 0x0003 is unreachable through
-         * opcd_dispatch, whose frame parse drops the same malformed frames) from the session
+        /* a frame answered NG for its SHAPE (0x0017; bad-length datagrams are
+         * handled before dispatch by opcd_reject_bad_length, which answers the
+         * session owner NG 0x0003 — the #218 block below) from the session
          * owner discards the open flow: a body-less frame may have carried
          * entries, so the later END must not commit a partial list. A
          * non-owner / logged-out sender never destroys the owner's flow. */
@@ -4534,6 +4570,107 @@ int main(void)
                    st.ip_list.present[50] && st.ip_list.present[51],
                    "#216 shape d: no state change when nobody is logged in");
             st.logged_in = true;
+        }
+
+        /* #218: a bad-length datagram whose fixed header is a SetIpConfigList
+         * REQUEST, from the session owner, discards the open flow (same call
+         * order as the receive loop: intake length 0, then the reject). */
+        {
+            static char tf_before[OPC_IPLIST_TEXT_MAX + 1], tf_after[OPC_IPLIST_TEXT_MAX + 1];
+            uint8_t tf[OPC_FRAME_MAX], tx[OPC_FRAME_MAX], tbad[OPC_FRAME_MAX];
+            opc_set_ip_config_list_req_t tq;
+            opc_header_t th;
+            uint16_t tcli_port = 0, tres = 0, terr = 0;
+            int tsrv = bind_loopback_udp(NULL);
+            int tcli = bind_loopback_udp(&tcli_port);
+            ssize_t tn, trn;
+            ASSERT(tsrv >= 0 && tcli >= 0, "#218: sockets bound");
+            st.udp_fd = tsrv;
+
+            memset(&tq, 0, sizeof tq);
+            tq.entry_count              = 1;
+            tq.entries[0].boundary_flag = OPC_LIST_BOUNDARY_CONTINUE;
+            tq.entries[0].list_number   = 62;
+            tq.entries[0].ip_address    = 0xC0A80236;
+            tq.entries[0].subnet_mask   = 0xFFFFFF00u;
+            tn = opc_set_ip_config_list_req_pack(tf, sizeof tf, 91, &tq);
+            ASSERT(tn > 0, "#218: CONTINUE frame built");
+            const size_t tlen = (size_t)tn - 10;   /* truncated: shorter than its Length */
+            ASSERT(opcd_intake_frame_len(tf, tlen) == 0, "#218: the truncated datagram is a bad-length one");
+
+            memset(tf_before, 0, sizeof tf_before);
+            (void)opc_store_read_all(g_iplist_path, tf_before, sizeof tf_before - 1);
+
+            /* a: owner, flow opened by START */
+            ASSERT(do_set_ip_list(&st, CIP, 61, OPC_LIST_BOUNDARY_START, 0xC0A80235) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#218 a: START opens a flow");
+            opcd_reject_bad_length(&st, tf, tlen, CIP, tcli_port);
+            ASSERT(wait_fd_readable(tcli, 1000) == 0, "#218 a: the owner is answered");
+            trn = recv(tcli, tx, sizeof tx, 0);
+            ASSERT(trn == 68 && opc_frame_parse(tx, (size_t)trn, &th, NULL, NULL) == 0 &&
+                   th.sequence_number == 91 &&
+                   opc_simple_ack_unpack(tx, (size_t)trn, OPC_REQ_SET_IP_CONFIG_LIST, &tres, &terr) == 0 &&
+                   tres == OPC_RESULT_NG && terr == OPC_ERR_PACKET_SIZE,
+                   "#218 a: NG 0x0003 echoing req/seq");
+            ASSERT(!st.ip_list_staging_active, "#218 a: the owner's bad-length frame discarded the flow");
+            ASSERT(do_set_ip_list(&st, CIP, 62, OPC_LIST_BOUNDARY_END, 0xC0A80236) == OPC_RESULT_NG &&
+                   g_last_iplist_err == OPC_ERR_LIST_SEQUENCE,
+                   "#218 a: END after the discarded flow -> 0x0018");
+            memset(tf_after, 0, sizeof tf_after);
+            (void)opc_store_read_all(g_iplist_path, tf_after, sizeof tf_after - 1);
+            ASSERT(iplist_count_present(&st.ip_list) == 2 && st.ip_list.present[50] &&
+                   st.ip_list.present[51] && strcmp(tf_before, tf_after) == 0,
+                   "#218 a: stored list and file unchanged");
+
+            /* b: the same datagram from a non-owner IP. The observer is bound
+             * on that IP (127.0.0.2) so a reply, were one sent, would arrive;
+             * a reply to an unbound address could never be observed (#185). */
+            ASSERT(do_set_ip_list(&st, CIP, 61, OPC_LIST_BOUNDARY_START, 0xC0A80235) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#218 b: owner START opens a flow");
+            {
+                int tother = socket(AF_INET, SOCK_DGRAM, 0);
+                struct sockaddr_in toa = {0};
+                socklen_t tol = sizeof toa;
+                toa.sin_family      = AF_INET;
+                toa.sin_addr.s_addr = htonl(CIP + 1);
+                ASSERT(tother >= 0 &&
+                       bind(tother, (struct sockaddr *)&toa, sizeof toa) == 0 &&
+                       getsockname(tother, (struct sockaddr *)&toa, &tol) == 0,
+                       "#218 b: non-owner observer bound on 127.0.0.2");
+                opcd_reject_bad_length(&st, tf, tlen, CIP + 1, ntohs(toa.sin_port));
+                ASSERT(wait_fd_readable(tother, 300) != 0, "#218 b: a non-owner gets no response");
+                if (tother >= 0) close(tother);
+            }
+            ASSERT(st.ip_list_staging_active, "#218 b: the owner's flow is still open");
+            ASSERT(do_set_ip_list(&st, CIP, 62, OPC_LIST_BOUNDARY_END, 0xC0A80236) == OPC_RESULT_OK &&
+                   !st.ip_list_staging_active,
+                   "#218 b: the owner's END then commits normally (61,62)");
+
+            /* c: owner, flow open, header is another command / not a REQUEST */
+            ASSERT(do_set_ip_list(&st, CIP, 63, OPC_LIST_BOUNDARY_START, 0xC0A80237) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#218 c: owner START opens a flow");
+            memcpy(tbad, tf, tlen);
+            ASSERT(opc_fixed_header_unpack(tbad, tlen, &th) == 0, "#218 c: header unpacked");
+            th.req_indication_id = OPC_REQ_SET_PASSWORD;
+            (void)opc_fixed_header_pack(tbad, &th);
+            opcd_reject_bad_length(&st, tbad, tlen, CIP, tcli_port);
+            ASSERT(wait_fd_readable(tcli, 1000) == 0, "#218 c1: the owner is answered");
+            trn = recv(tcli, tx, sizeof tx, 0);
+            ASSERT(st.ip_list_staging_active, "#218 c1: another command's bad-length frame leaves the flow open");
+            th.req_indication_id = OPC_REQ_SET_IP_CONFIG_LIST;
+            th.command_type      = OPC_CMD_INDICATION;
+            (void)opc_fixed_header_pack(tbad, &th);
+            opcd_reject_bad_length(&st, tbad, tlen, CIP, tcli_port);
+            ASSERT(wait_fd_readable(tcli, 1000) == 0, "#218 c2: the owner is answered");
+            trn = recv(tcli, tx, sizeof tx, 0);
+            ASSERT(st.ip_list_staging_active, "#218 c2: a non-REQUEST 0x1002 bad-length frame leaves the flow open");
+            ASSERT(do_set_ip_list(&st, CIP, 64, OPC_LIST_BOUNDARY_END, 0xC0A80238) == OPC_RESULT_OK &&
+                   !st.ip_list_staging_active,
+                   "#218 c: the owner's END then commits normally (63,64)");
+
+            st.udp_fd = -1;
+            if (tsrv >= 0) close(tsrv);
+            if (tcli >= 0) close(tcli);
         }
 
         /* ChangeIp reserved, slot dropped by a later replacement before Logout ->
