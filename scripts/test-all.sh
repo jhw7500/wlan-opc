@@ -115,6 +115,10 @@ chk "set-ip-list START(slot1) → OK"          "OK"           $VHL set-ip-list -
 # 25가 비어 있다"는 타겟 상태에 기대는 조건부 보장일 뿐이다.
 chk "change-ip (END 전) → NG 0x0012 conflict" "0x0012"      $VHL change-ip --slot 0
 chk "set-ip-list 비연속 netmask → NG 0x0012"  "0x0012"      $VHL set-ip-list --slot 2 --flag cont --ip 10.0.0.60 --mask 0.255.0.0 --gw 10.0.0.1 --ntp 10.0.0.2 --essid testnet
+# #216: 값 오류 항목은 응답을 NG 로 하고 흐름을 버린다 — 이어지는 END 는 0x0018 이므로 START 부터 다시 보낸다.
+# 커밋은 목록 전체를 이 흐름의 항목으로 교체한다(보내지 않은 번호는 사라진다). 이 스위트는 끝에서
+# /usr/local/opc/etc 만 스냅샷으로 되돌린다 — 고객 파일(/home/admin/iplist.txt)은 되돌리지 않는다.
+chk "set-ip-list START(slot1) 재송 → OK"      "OK"          $VHL set-ip-list --slot 1 --flag start --ip 10.0.0.50 --mask 255.255.255.0 --gw 0.0.0.0 --ntp 0.0.0.0 --essid ""
 chk "set-ip-list END(slot1) → OK commit"      "OK"          $VHL set-ip-list --slot 1 --flag end --ip 10.0.0.50 --mask 255.255.255.0 --gw 0.0.0.0 --ntp 0.0.0.0 --essid ""
 chk "set-ip-list start_end(slot3) 단일프레임 → OK" "OK"       $VHL set-ip-list --slot 3 --flag start_end --ip 10.0.0.70 --mask 255.255.255.0 --gw 10.0.0.1 --ntp 10.0.0.2 --essid testnet
 

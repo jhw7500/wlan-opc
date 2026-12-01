@@ -40,12 +40,14 @@ extern "C" {
  * Saturation is NOT limited to a non-compliant client (the earlier claim here
  * was wrong, #140). §4.1.3.1 only makes the VHL wait for a RESPONSE before
  * sending the next request — it says nothing about how many jobs a request
- * leaves behind. A SetIpConfigList whose tail entry fails after an earlier
- * one committed answers NG immediately and still queues a no-ack write (the
- * no_ack argument of handler.c persist_ip_list). Back-to-back frames like
+ * leaves behind. A SetIpConfigList whose tail entry failed after an earlier
+ * one committed used to answer NG immediately and still queue a no-ack write
+ * (the no_ack argument of handler.c persist_ip_list). Back-to-back frames like
  * that used to fill every slot; since #144 handler.c admits a persisted
  * resource (password, IP list, radio) only while it has no outstanding job
- * (persist_resource_busy), so they no longer pile up. An IP list completion
+ * (persist_resource_busy), so they no longer pile up. Since #216 an NG
+ * SetIpConfigList commits and queues nothing, so that handler no longer queues
+ * a no-ack write at all. An IP list completion
  * also queues a log-only copy to the customer file (#194).
  *
  * Shutdown: opc_store_async_destroy() completes every queued job before

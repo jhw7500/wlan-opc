@@ -113,7 +113,7 @@ ID/Length 는 `protocol/ids.h`·`protocol/commands.h`·스펙 §3.3 검증값. E
 | GetBasicInfo | `0x0001` | `basic-info` | 불요 | 0 | 72 | Vendor=0x00902cfb, Station=SINGLE(0x0001) | (발행조건 없음, 항상 응답) | §3.3.3 |
 | GetDeviceInfo | `0x0002` | `device-info` | 요 | 0 | 408 | 전 필드 디코드 | 미로그인→**0x0001** ; indication ON 중→**0x0010** | §3.3.4 |
 | SetPassword | `0x1001` | `set-password --old --new` | 요 | 312 | 60 | OK + restart 후 잔존 | 구비번 오타→0x0010 ; 신비번 문자·빈 값/NUL→0x0013/0x0014 ; NVRAM→0x0004 | §3.3.5 |
-| SetIpConfigList | `0x1002` | `set-ip-list --slot --flag start\|cont\|end\|start_end --ip --mask --gw --ntp --essid` | 요 | 56+64·n | 60 | END(또는 0x0003 start_end) 수신 시 commit | slot→0x0010 ; IP→0x0011 ; netmask→0x0012 ; GW→0x0013 ; NTP→0x0014 ; ESSID 문자/NUL→0x0015/0x0016 ; Len≠56+64n→0x0017 ; seq위반→0x0018 | §3.3.6 |
+| SetIpConfigList | `0x1002` | `set-ip-list --slot --flag start\|cont\|end\|start_end --ip --mask --gw --ntp --essid` | 요 | 56+64·n | 60 | END(또는 0x0003 start_end) 수신 시 commit — 목록은 이 흐름에서 보낸 항목으로 통째 교체(#216) | slot→0x0010 ; IP→0x0011(0.0.0.0 포함, #216) ; netmask→0x0012 ; GW→0x0013 ; NTP→0x0014 ; ESSID 문자/NUL→0x0015/0x0016 ; Len≠56+64n→0x0017 ; seq위반→0x0018 ; 항목 오류 시 흐름 폐기(START부터 재송)·저장 목록 불변 | §3.3.6 |
 | ChangeIpAddress | `0x1003` | `change-ip --slot N` | 요 | 60 | 60 | OK(armed)→logout 후 적용 | slot→0x0010 ; 빈 슬롯→**0x0011** ; 리스트변경 중 경합→**0x0012** | §3.3.7 |
 | SetRadioConfig | `0x1004` | `set-radio --station --w1-band --w1-chlist --w1-mode --w1-bw [--w2-* --priority]` | 요 | 84 | 60 | OK + reboot 잔존(wpa freq 실수정) | station→0x0010 ; band(6G)→**0x0011** ; chlist/priority→0x0012 ; mode→**0x0013** ; bw→**0x0014** ; 적용실패→0x0050 | §3.3.8 |
 | SetIndicationConfig | `0x1005` | `set-indication --bits HEX --period S --to A.B.C.D:PORT` | 요 | 64 | 60 | unicast OK | 미할당 bit→0x0010 ; 비유니캐스트(0.0.0.0/mcast/bcast)→**0x0012** | §3.3.9 |
@@ -307,7 +307,7 @@ echo "== RESULT: $pass PASS / $fail FAIL =="
 | 명령 | 부작용 | 영속성 | 원복 / 주의 |
 |---|---|---|---|
 | `set-password` | `/usr/local/opc/etc` 비번 갱신 | 영구(restart 잔존) | **사전 sha 백업** 후 검증, NG 경로 우선. 잠기면 복구 곤란 |
-| `set-ip-list` | `iplist.txt` END 시 commit(#194 텍스트, 그 전에는 바이너리 `iplist.cfg`) | 영구(NVRAM) | `cp iplist.txt{,.bak}` → 검증 → 복원 → sha 대조 |
+| `set-ip-list` | `iplist.txt` END 시 commit — 목록 전체 교체(#216)(#194 텍스트, 그 전에는 바이너리 `iplist.cfg`) | 영구(NVRAM) | `cp iplist.txt{,.bak}` → 검증 → 복원 → sha 대조 |
 | `set-radio` | **wpa_supplicant conf의 freq 실제 수정** | 영구(reboot 잔존) | OK 경로는 링크 끊김 가능 → **NG 경로 우선**(apply 전 거부, 링크 무영향) |
 | `change-ip` | nxp 백엔드가 **eth0 관리 IP 를 `ip addr` 로 실변경** | 휘발(reboot→`22-eth0.network` 복원; mlan /32 보존) | **OK(armed)는 logout 시 ssh 경로 IP 변경→끊김** → 콘솔 필요. 원격은 **conflict(0x0012) 거부 경로만** |
 | `reset` | **보드 재부팅**(`wlan_reboot_policy.sh --source opc_reset --force`; MFG/uptime/cooldown/loop 게이트 우회, #164) | 휘발 상태 전부 초기화(ssh 세션 단절, change-ip 런타임 IP·set-indication 설정 소멸) | 재부팅 완료까지 대기(boot_id 변경 → opcd active → basic-info). 스크립트 부재·실행기 실패(exit≠0)면 재부팅 없이 opcd만 재시작(`RestartSec=2`); SIGTERM 아닌 시그널 종료는 "미확인"(재부팅이 이어질 수도 있음, 감사 로그 "could not confirm a reboot")이라 보드가 살아 있으면 opcd만 재시작 |

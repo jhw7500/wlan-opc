@@ -120,7 +120,7 @@ typedef enum opcd_radio_recovery_state {
 #define OPCD_PENDING_ACK_MAX 16
 typedef struct opcd_pending_ack {
     bool     in_use;
-    bool     no_ack;        /* partial IP commit: preserve the earlier immediate NG */
+    bool     no_ack;        /* completion sends no ack; SetIpConfigList no longer sets it (#216) */
     opcd_persist_resource_t resource;
     uint16_t req_id;        /* OPC_REQ_* whose ack format to pack */
     uint16_t seq;           /* echoed sequence number */
@@ -181,7 +181,8 @@ typedef struct opcd_state {
     bool     radio_revert_committed;
     bool     radio_persist_baseline_valid;
 
-    /* SetIpConfigList staging — accumulates entries until END boundary flag. */
+    /* SetIpConfigList staging — entries of the open flow (started empty at
+     * START, #216) until the END boundary flag commits them as the whole list. */
     opcd_ip_list_t ip_list_staging;
     bool     ip_list_staging_active;
 

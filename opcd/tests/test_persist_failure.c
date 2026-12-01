@@ -539,9 +539,10 @@ static void test_ip_publication_and_no_ack(const char *pw_path,
           stub_apply_ip_last_iface() == 1,
           "ip replaced-unsynced: peer_route Logout applies candidate on mlan0");
 
-    /* Re-open the session for a partial commit whose later entry is invalid.
-     * Its immediate SLOT_RANGE NG is authoritative; completion publishes the
-     * valid prefix without sending a second ack. */
+    /* Re-open the session for a request whose later entry is invalid (#216).
+     * The first entry closes a flow (START_END) but the request is NG, so the
+     * valid prefix is neither committed nor persisted: no job is queued, the
+     * list and the file stay as they were, and no second ack follows. */
     st.logged_in = true;
     st.holder_ip = 0x7f000001u;
     st.holder_port = port;
@@ -552,22 +553,17 @@ static void test_ip_publication_and_no_ack(const char *pw_path,
                           0xc6336414u, "jhw_wlan_");
     partial[1] = ip_entry(0, OPC_LIST_BOUNDARY_START_END,
                           0xc633641eu, "bad_slot");
-    fault_arm(FAULT_BLOCK_FILE_FSYNC);
     n = dispatch_ip_list(&st, port, 210, partial, 2, resp);
     CHECK(n > 0 && unpack_ip_result(resp, n, &ip_err) == OPC_RESULT_NG &&
           ip_err == OPC_ERR_SLOT_RANGE,
           "ip partial: later validation error is returned immediately");
-    CHECK(wait_fault_entered(1000) == 0 && !st.ip_list.present[1],
-          "ip partial: committed prefix waits for persistence publication");
-    fault_clear();
-    CHECK(wait_readable(opc_store_async_event_fd(store), 3000) == 0,
-          "ip partial: no-ack write completes");
-    opcd_store_async_on_ready(&st);
-    CHECK(st.ip_list.present[1] &&
-          st.ip_list.slots[1].ip_address == partial[0].ip_address,
-          "ip partial: durable no-ack completion publishes the valid prefix");
+    CHECK(wait_readable(opc_store_async_event_fd(store), 300) != 0,
+          "ip partial: an NG request queues no write");
+    CHECK(!st.ip_list.present[1] && st.ip_list.present[0] &&
+          ip_file_equals(ip_path, &st.ip_list),
+          "ip partial: the valid prefix is not committed and the file is unchanged");
     CHECK(recv(client, wire, sizeof wire, MSG_DONTWAIT) < 0,
-          "ip partial: completion does not send a second ack");
+          "ip partial: no second ack follows");
 
     fault_clear();
     opc_store_async_finish(store);
@@ -649,17 +645,17 @@ static void test_ip_failed_commit_drops_dependent_staging(const char *pw_path,
     n = recv_ack(client, wire, 1000);
     CHECK(unpack_ip_result(wire, n, &ip_err) == OPC_RESULT_OK &&
           st.ip_list.present[0] && st.ip_list_staging_active &&
-          st.ip_list_staging.present[0] && st.ip_list_staging.present[1],
-          "ip chain durable: same-session completion publishes dependent staging");
+          !st.ip_list_staging.present[0] && st.ip_list_staging.present[1],
+          "ip chain durable: same-session completion publishes dependent staging (the trailing START opens an empty flow, #216)");
     CHECK(dispatch_ip_list(&st, port, 246, &end, 1, resp) == 0 &&
           wait_readable(opc_store_async_event_fd(store), 3000) == 0,
           "ip chain durable: later END commits the published trailing cycle");
     opcd_store_async_on_ready(&st);
     n = recv_ack(client, wire, 1000);
     CHECK(unpack_ip_result(wire, n, &ip_err) == OPC_RESULT_OK &&
-          st.ip_list.present[0] && st.ip_list.present[1] &&
+          !st.ip_list.present[0] && st.ip_list.present[1] &&
           st.ip_list.present[2] && !st.ip_list_staging_active,
-          "ip chain durable: dependent cycle completes normally");
+          "ip chain durable: dependent cycle completes and replaces the list (numbers 2,3 only)");
     opc_store_async_finish(store);
     opcd_store_async_on_ready(&st);
     st.store_async = NULL;
@@ -720,8 +716,9 @@ static void test_ip_failed_commit_drops_dependent_staging(const char *pw_path,
           ip_err == OPC_ERR_LIST_SEQUENCE && !st.ip_list.present[0],
           "ip chain sync: later END cannot resurrect the failed prefix");
 
-    /* A later validation error makes the ack immediate, but the queued valid
-     * prefix and its dependent open cycle still follow the store outcome. */
+    /* A later validation error (#216): the ack is immediate and the request
+     * changes nothing — no write is queued for the valid prefix and no open
+     * cycle survives. */
     server = bind_loopback(NULL);
     client = bind_loopback(&port);
     store = opc_store_async_create();
@@ -733,17 +730,16 @@ static void test_ip_failed_commit_drops_dependent_staging(const char *pw_path,
           "ip chain partial: old durable baseline written");
     opc_ipcfg_entry_t partial[3] = { chained[0], chained[1],
         ip_entry(0, OPC_LIST_BOUNDARY_START_END, 0xc633642bu, "bad_slot") };
-    fault_arm(FAULT_RENAME);
     n = dispatch_ip_list(&st, port, 240, partial, 3, resp);
     CHECK(n > 0 && unpack_ip_result(resp, n, &ip_err) == OPC_RESULT_NG &&
           ip_err == OPC_ERR_SLOT_RANGE,
           "ip chain partial: later validation error is immediate");
-    CHECK(wait_readable(opc_store_async_event_fd(store), 3000) == 0,
-          "ip chain partial: no-ack failed commit completes");
-    opcd_store_async_on_ready(&st);
+    CHECK(wait_readable(opc_store_async_event_fd(store), 300) != 0,
+          "ip chain partial: no write is queued");
     CHECK(!st.ip_list.present[0] && !st.ip_list_staging_active &&
+          file_equals(ip_path, "", 0) &&
           recv(client, wire, sizeof wire, MSG_DONTWAIT) < 0,
-          "ip chain partial: unchanged no-ack completion publishes no dependent state");
+          "ip chain partial: nothing is committed, staged, written or acked again");
     n = dispatch_ip_list(&st, port, 241, &end, 1, resp);
     CHECK(n > 0 && unpack_ip_result(resp, n, &ip_err) == OPC_RESULT_NG &&
           ip_err == OPC_ERR_LIST_SEQUENCE && !st.ip_list.present[0],
@@ -962,19 +958,31 @@ static void test_ip_full_list_text(const char *pw_path, const char *ip_path,
     unlink(last_path);
     st.paths.ip_list_user = user_path;
     st.paths.ip_list_user_last = last_path;
-    for (uint16_t i = 0; i < OPC_IPCFG_LIST_MAX_SLOTS - 1; i++) {
-        st.ip_list.slots[i] = ip_entry((uint16_t)(i + 1), 0, 0x0a000001u | ((uint32_t)i << 8),
-                                       "abcdefghijklmnopqrstuvwxyz01234");
-        st.ip_list.slots[i].default_gateway = 0x0a0000feu | ((uint32_t)i << 8);
-        st.ip_list.slots[i].ntp_server = 0x0a000002u;
-        st.ip_list.present[i] = 1;
-    }
     uint8_t resp[OPC_FRAME_MAX], wire[OPC_FRAME_MAX];
-    opc_ipcfg_entry_t last = ip_entry(OPC_IPCFG_LIST_MAX_SLOTS, OPC_LIST_BOUNDARY_START_END,
-                                      0x0a007f01u, "last_list");
-    CHECK(dispatch_ip_list(&st, port, 500, &last, 1, resp) == 0 &&
-          wait_readable(opc_store_async_event_fd(store), 3000) == 0,
-          "full list: the 128th list defers its ack and the write completes");
+    /* #216: the list is replaced, so a full 128-entry list is one flow
+     * (START, CONTINUE..., END) over seven requests of at most 20 entries. */
+    opc_ipcfg_entry_t all[OPC_IPCFG_LIST_MAX_SLOTS];
+    for (size_t i = 0; i < OPC_IPCFG_LIST_MAX_SLOTS; i++) {
+        uint16_t flag = i == 0 ? OPC_LIST_BOUNDARY_START
+                      : i == OPC_IPCFG_LIST_MAX_SLOTS - 1 ? OPC_LIST_BOUNDARY_END
+                      : OPC_LIST_BOUNDARY_CONTINUE;
+        all[i] = ip_entry((uint16_t)(i + 1), flag, 0x0a000001u | ((uint32_t)i << 8),
+                          "abcdefghijklmnopqrstuvwxyz01234");
+        all[i].default_gateway = 0x0a0000feu | ((uint32_t)i << 8);
+        all[i].ntp_server = 0x0a000002u;
+    }
+    bool early_ok = true;
+    ssize_t last_n = -1;
+    for (size_t off = 0; off < OPC_IPCFG_LIST_MAX_SLOTS; off += OPC_IPCFG_LIST_MAX_PER_REQ) {
+        size_t cnt = OPC_IPCFG_LIST_MAX_SLOTS - off;
+        if (cnt > OPC_IPCFG_LIST_MAX_PER_REQ) cnt = OPC_IPCFG_LIST_MAX_PER_REQ;
+        last_n = dispatch_ip_list(&st, port, (uint16_t)(500 + off), &all[off], cnt, resp);
+        if (off + cnt < OPC_IPCFG_LIST_MAX_SLOTS)
+            early_ok = early_ok && last_n > 0 && unpack_ip_result(resp, last_n, NULL) == OPC_RESULT_OK;
+    }
+    CHECK(early_ok, "full list: every request before the END is accepted");
+    CHECK(last_n == 0 && wait_readable(opc_store_async_event_fd(store), 3000) == 0,
+          "full list: the END defers its ack and the write completes");
     opcd_store_async_on_ready(&st);
     uint16_t err = 0;
     ssize_t n = recv_ack(client, wire, 1000);

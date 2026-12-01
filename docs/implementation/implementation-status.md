@@ -96,7 +96,7 @@
 | #104 | 재송(Retry) 응답 SN: 재송 폐기·원 요구 SN 응답 | **완료** — SET_RADIO 재송(동일 payload + ack 대기 중)을 apply 전에 폐기, 원 요구 SN pending ack 유지(그림 4-2). 재적용·2차 write 없음. 엇갈림(cross) 재송은 응답 후 도착 → 자기 SN으로 즉시 응답. 재송 판정은 전체 payload를 해당 (ip,port) pending 슬롯이 보관한 요청과 비교(전역 st->radio 아님). 테스트 21/21b/21c/21d. password/ip 재송의 원-SN 응답 확장은 Q6 회신 후 후속 |
 | #105 | Indication Period 내 마지막 상태만 통지(coalesce) | **완료** — WlanStatus/Roaming/ApDisconnect는 period>0이면 종류별 슬롯에 최신 상태만 적재하고 period 경계(opcd_ind_tick)에서 1건 flush(에지→주기 샘플링). period=0은 즉시 송신 유지(발주처 Q). 설정변경 시 슬롯 정리(로그아웃 시 정리는 #160으로 제거 — 통지 설정이 세션과 무관해져 대기 중 상태 변화를 버리지 않음). 슬롯 키에 링크 idx(#106 전방호환, 현재 idx0만). 테스트 23b/23c |
 | #106 | Dual 링크별 통지 — 링크 식별 방식 발주처 문의 선행 | 차단 |
-| #107 | SetIPConfigList Boundary 0x0003(시작 및 완료) 단일 프레임 커밋 | **완료** — 0x0003 = START(확정 리스트 시드·병합) + END(커밋·IP 리스트 파일 저장) 단일 프레임. 0x0003 뒤 CONTINUE/END는 START 없는 시퀀스 → 0x0018. 테스트 14d/14e, vhlctl `--flag start_end` |
+| #107 | SetIPConfigList Boundary 0x0003(시작 및 완료) 단일 프레임 커밋 | **완료** — 0x0003 = START + END(커밋·IP 리스트 파일 저장) 단일 프레임(처음엔 확정 리스트 시드·병합이었으나 #216에서 빈 목록에서 시작하는 통째 교체로 바뀜). 0x0003 뒤 CONTINUE/END는 START 없는 시퀀스 → 0x0018. 테스트 14d/14e, vhlctl `--flag start_end` |
 
 ## ⑤ Rev1.01 문의(Q1~Q10) 검토 후속 — 이슈 #120~#122 (2026-09-04 등록)
 

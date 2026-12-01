@@ -29,7 +29,7 @@ complete. Until Phase 3 lands, sections marked `[Phase ≥ 3]` are placeholders.
 ## 3. Configuration writes [Phase ≥ 2]
 
 - [ ] `set-password --old <secret> --new <newsecret>` returns OK and survives `systemctl restart opcd`
-- [ ] `set-ip-list --file iplist.cfg` (covering all 128 slots in multiple requests) commits **only** when the boundary-end flag is seen — verified by `stat /usr/local/opc/etc/iplist.txt`
+- [ ] `set-ip-list` START → cont … → end (one entry per `vhlctl` run; every list number of the flow is sent in that one START..END flow) commits **only** when the boundary-end flag is seen — verified by `stat /usr/local/opc/etc/iplist.txt`. The committed list is exactly the entries of that flow: list numbers not sent no longer exist (#216). An entry error (including device IP 0.0.0.0 → NG `0x0011`) discards the flow; resend from START
 - [ ] Sending `change-ip --slot 25` **before** the boundary-end flag returns NG with Error Cause = `0x0012` (conflict)
 - [ ] `change-ip --slot 25` followed by `logout` applies the new IP **after** Logout response is sent (verify with `ip addr` on the target post-logout)
 - [ ] Power-cycle the target — IP returns to the value stored in `iplist.txt` (the change-ip change is volatile, as spec'd)
