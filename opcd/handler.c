@@ -1489,6 +1489,17 @@ static int handle_set_password(opcd_state_t *st, const uint8_t *frame, size_t fl
     return 0;
 }
 
+/* #216: drop the open SetIpConfigList flow — the live staging, and the
+ * trailing flow an in-flight deferred write would publish on completion.
+ * The write's committed part (pending_ip_list) and its ack are untouched. */
+static void ip_flow_discard(opcd_state_t *st)
+{
+    memset(&st->ip_list_staging, 0, sizeof st->ip_list_staging);
+    st->ip_list_staging_active = false;
+    memset(&st->pending_ip_staging, 0, sizeof st->pending_ip_staging);
+    st->pending_ip_staging_active = false;
+}
+
 static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, size_t flen,
                                      uint32_t ip, uint16_t port, uint8_t *resp, size_t rcap,
                                      ssize_t *rlen, uint16_t seq)
@@ -1499,8 +1510,13 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
     /* Frame-shape checks (0x0017 / 0x0003) deliberately precede the login
      * check: they are protocol-level properties of the datagram itself,
      * independent of any session, mirroring every handler's unpack-first
-     * ordering. */
+     * ordering. #216: such a frame may have carried entries, so when it comes
+     * from the logged-in session owner the open flow is discarded (a later
+     * END would otherwise commit a partial list); from anyone else it changes
+     * nothing, so a non-owner cannot destroy the owner's flow. */
     int urc = opc_set_ip_config_list_req_unpack(frame, flen, &req);
+    if (urc != 0 && session_owns(st, ip))
+        ip_flow_discard(st);
     if (urc == OPC_UNPACK_ERR_LIST_SIZE) {
         /* §3.3.6 0x0017: body is not 64×n (n=1..20) — list-size violation (D1) */
         result = OPC_RESULT_NG; err = OPC_ERR_IPCFG_LIST_SIZE;
@@ -1600,8 +1616,7 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
             /* NG: discard the flow and keep the stored list. Nothing was
              * committed to memory (candidate is only a local) and nothing is
              * queued for NVRAM; only the reserved store slot is returned. */
-            memset(&st->ip_list_staging, 0, sizeof st->ip_list_staging);
-            st->ip_list_staging_active = false;
+            ip_flow_discard(st);
             opc_store_async_cancel(st->store_async, reservation);
         } else if (committed) {
             /* One NVRAM write per request, after the last commit — the final

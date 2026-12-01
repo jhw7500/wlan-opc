@@ -3199,6 +3199,47 @@ int main(void)
             zrn = recv(cli, zrx, sizeof zrx, 0);
             ASSERT(zrn > 0 && !st.ip_list.present[1], "#216 async: slot 2 cleared in the committed list after completion");
 
+            /* a write in flight whose request ended with a trailing open flow
+             * ([START_END 3, START 4]): the owner's malformed frame before the
+             * completion discards that flow, so the completion does not
+             * re-open it. The committed part and its ack are untouched. */
+            init_state(&st, OPC_PASSWORD_DEFAULT);
+            st.udp_fd      = srv;
+            st.store_async = sa;
+            (void)do_login(&st, LOOP, OPC_PASSWORD_DEFAULT);
+            memset(&zq, 0, sizeof zq);
+            zq.entry_count              = 2;
+            zq.entries[0].boundary_flag = OPC_LIST_BOUNDARY_START_END;
+            zq.entries[0].list_number   = 3;
+            zq.entries[0].ip_address    = 0xC0A80167;
+            zq.entries[0].subnet_mask   = 0xFFFFFF00u;
+            zq.entries[1].boundary_flag = OPC_LIST_BOUNDARY_START;
+            zq.entries[1].list_number   = 4;
+            zq.entries[1].ip_address    = 0xC0A80168;
+            zq.entries[1].subnet_mask   = 0xFFFFFF00u;
+            zfn   = opc_set_ip_config_list_req_pack(zf, sizeof zf, 93, &zq);
+            zrlen = -1;
+            zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
+            ASSERT(zdrc == 0 && zrlen == 0 && st.pending_ip_staging_active,
+                   "#216 async/shape: write in flight with a trailing open flow");
+            zfn   = opc_frame_build(zf, sizeof zf, OPC_CMD_REQUEST,
+                                    OPC_REQ_SET_IP_CONFIG_LIST, 94, 56, NULL, 0);
+            zrlen = -1;
+            zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
+            ASSERT(zdrc == 0 && zrlen > 0, "#216 async/shape: owner's 0-entry frame answered NG at once");
+            ASSERT(!st.pending_ip_staging_active,
+                   "#216 async/shape: the in-flight write's trailing flow is discarded");
+            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0,
+                   "#216 async/shape: in-flight write completed");
+            opcd_store_async_on_ready(&st);
+            ASSERT(wait_fd_readable(cli, 5000) == 0, "#216 async/shape: the original's ack arrived");
+            zrn = recv(cli, zrx, sizeof zrx, 0);
+            ASSERT(zrn > 0 && st.ip_list.present[2] && !st.ip_list.present[3] &&
+                   iplist_count_present(&st.ip_list) == 1,
+                   "#216 async/shape: the committed list is the in-flight one");
+            ASSERT(!st.ip_list_staging_active,
+                   "#216 async/shape: no flow is open after the completion");
+
             /* the clear's write FAILS: the committed list keeps slot 2, so the
              * deferred decision arms the reserved change from the committed
              * entry — the VHL's NG/NVRAM ack and what the device does agree
@@ -4428,6 +4469,71 @@ int main(void)
             ASSERT(iplist_count_present(&st.ip_list) == 2 && st.ip_list.present[2] &&
                    st.ip_list.present[3],
                    "#216: a 0-entry request never empties the list");
+        }
+
+        /* a frame answered NG for its SHAPE (0x0017; 0x0003 is unreachable through
+         * opcd_dispatch, whose frame parse drops the same malformed frames) from the session
+         * owner discards the open flow: a body-less frame may have carried
+         * entries, so the later END must not commit a partial list. A
+         * non-owner / logged-out sender never destroys the owner's flow. */
+        {
+            static char sf_before[OPC_IPLIST_TEXT_MAX + 1], sf_after[OPC_IPLIST_TEXT_MAX + 1];
+            uint8_t bf[OPC_FRAME_MAX], br[OPC_FRAME_MAX];
+            ssize_t bfn, brl = 0;
+            opc_set_ip_config_list_ack_t back;
+
+            bfn = opc_frame_build(bf, sizeof bf, OPC_CMD_REQUEST,
+                                  OPC_REQ_SET_IP_CONFIG_LIST, 78, 56, NULL, 0);
+            ASSERT(bfn > 0, "#216 shape: 0-entry frame built");
+
+            memset(sf_before, 0, sizeof sf_before);
+            (void)opc_store_read_all(g_iplist_path, sf_before, sizeof sf_before - 1);
+
+            /* a: owner, 0-entry frame (0x0017) */
+            ASSERT(do_set_ip_list(&st, CIP, 51, OPC_LIST_BOUNDARY_START, 0xC0A80233) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#216 shape a: START opens a flow");
+            brl = 0;
+            (void)opcd_dispatch(&st, bf, (size_t)bfn, CIP, 5000, br, sizeof br, &brl);
+            ASSERT(brl > 0 && opc_set_ip_config_list_ack_unpack(br, (size_t)brl, &back) == 0 &&
+                   back.result == OPC_RESULT_NG && back.error_cause == OPC_ERR_IPCFG_LIST_SIZE,
+                   "#216 shape a: owner's 0-entry frame -> NG 0x0017");
+            ASSERT(!st.ip_list_staging_active, "#216 shape a: the owner's 0x0017 frame discarded the flow");
+            ASSERT(do_set_ip_list(&st, CIP, 52, OPC_LIST_BOUNDARY_END, 0xC0A80234) == OPC_RESULT_NG &&
+                   g_last_iplist_err == OPC_ERR_LIST_SEQUENCE,
+                   "#216 shape a: END after the discarded flow -> 0x0018");
+            memset(sf_after, 0, sizeof sf_after);
+            (void)opc_store_read_all(g_iplist_path, sf_after, sizeof sf_after - 1);
+            ASSERT(iplist_count_present(&st.ip_list) == 2 && st.ip_list.present[2] &&
+                   st.ip_list.present[3] && strcmp(sf_before, sf_after) == 0,
+                   "#216 shape a: stored list and file unchanged");
+
+            /* c: a non-owner's malformed frame gets the frame-level NG and leave the owner's flow */
+            ASSERT(do_set_ip_list(&st, CIP, 51, OPC_LIST_BOUNDARY_START, 0xC0A80233) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#216 shape c: owner START opens a flow");
+            brl = 0;
+            (void)opcd_dispatch(&st, bf, (size_t)bfn, CIP + 1, 5000, br, sizeof br, &brl);
+            ASSERT(brl > 0 && opc_set_ip_config_list_ack_unpack(br, (size_t)brl, &back) == 0 &&
+                   back.result == OPC_RESULT_NG && back.error_cause == OPC_ERR_IPCFG_LIST_SIZE,
+                   "#216 shape c: non-owner's 0-entry frame -> frame-level NG 0x0017");
+            ASSERT(st.ip_list_staging_active, "#216 shape c: the owner's flow is still open");
+            ASSERT(do_set_ip_list(&st, CIP, 52, OPC_LIST_BOUNDARY_END, 0xC0A80234) == OPC_RESULT_OK &&
+                   iplist_count_present(&st.ip_list) == 2 && st.ip_list.present[50] &&
+                   st.ip_list.present[51] && !st.ip_list_staging_active,
+                   "#216 shape c: the owner's END then commits normally (51,52)");
+
+            /* d: nobody logged in -> frame-level NG, no state change */
+            ASSERT(do_set_ip_list(&st, CIP, 53, OPC_LIST_BOUNDARY_START, 0xC0A80235) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#216 shape d: START opens a flow");
+            st.logged_in = false;
+            brl = 0;
+            (void)opcd_dispatch(&st, bf, (size_t)bfn, CIP, 5000, br, sizeof br, &brl);
+            ASSERT(brl > 0 && opc_set_ip_config_list_ack_unpack(br, (size_t)brl, &back) == 0 &&
+                   back.result == OPC_RESULT_NG && back.error_cause == OPC_ERR_IPCFG_LIST_SIZE,
+                   "#216 shape d: logged-out 0-entry frame -> frame-level NG 0x0017");
+            ASSERT(st.ip_list_staging_active && iplist_count_present(&st.ip_list) == 2 &&
+                   st.ip_list.present[50] && st.ip_list.present[51],
+                   "#216 shape d: no state change when nobody is logged in");
+            st.logged_in = true;
         }
 
         /* ChangeIp reserved, slot dropped by a later replacement before Logout ->
