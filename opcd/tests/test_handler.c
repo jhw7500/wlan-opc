@@ -3246,6 +3246,16 @@ int main(void)
             st.udp_fd      = srv;
             st.store_async = sa;
             (void)do_login(&st, LOOP, OPC_PASSWORD_DEFAULT);
+            memset(&zq, 0, sizeof zq);                       /* slot 3 committed, then an open flow for slot 4 */
+            zq.entry_count              = 2;
+            zq.entries[0].boundary_flag = OPC_LIST_BOUNDARY_START_END;
+            zq.entries[0].list_number   = 3;
+            zq.entries[0].ip_address    = 0xC0A80167;
+            zq.entries[0].subnet_mask   = 0xFFFFFF00u;
+            zq.entries[1].boundary_flag = OPC_LIST_BOUNDARY_START;
+            zq.entries[1].list_number   = 4;
+            zq.entries[1].ip_address    = 0xC0A80168;
+            zq.entries[1].subnet_mask   = 0xFFFFFF00u;
             zfn   = opc_set_ip_config_list_req_pack(zf, sizeof zf, 95, &zq);
             zrlen = -1;
             zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
