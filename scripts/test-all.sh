@@ -38,19 +38,21 @@ snap=$(vhl_ssh 'E=/usr/local/opc/etc; U=/home/admin/iplist.txt; B=/usr/local/opc
 echo "  $snap"
 case "$snap" in
   snapshot-ok) ;;
-  leftover-backup) echo "  이전 실행의 복원이 끝나지 않았다(etc.testbak 또는 고객 파일 스냅샷 잔존 — 원본일 수 있음). 타겟에서 내용을 확인한 뒤 cd /usr/local/opc && (iplist.user.testbak 이 있으면 cp -a iplist.user.testbak /home/admin/iplist.txt, iplist.user.absent 가 있으면 rm -f /home/admin/iplist.txt) && rm -rf etc && mv etc.testbak etc && rm -f iplist.user.testbak iplist.user.absent && systemctl restart opcd 로 수동 복원하고 재실행. 중단(타겟 미변경)"; exit 1 ;;
+  leftover-backup) echo "  이전 실행의 복원이 끝나지 않았다(etc.testbak 또는 고객 파일 스냅샷 잔존 — 원본일 수 있음). 타겟에서 내용을 확인한 뒤 systemctl stop opcd && cd /usr/local/opc && (iplist.user.testbak 이 있으면 cp -a iplist.user.testbak /home/admin/iplist.txt, iplist.user.absent 가 있으면 rm -f /home/admin/iplist.txt) && rm -rf etc && mv etc.testbak etc && rm -f iplist.user.testbak iplist.user.absent && systemctl start opcd 로 수동 복원하고 재실행. 중단(타겟 미변경)"; exit 1 ;;
   *) echo "  스냅샷 실패(부분 복사본은 삭제됨) — 중단(타겟 미변경)"; exit 1 ;;
 esac
-restore(){ echo; sec "TEARDOWN: etc + 고객 IP 리스트 파일 복원 + opcd 재시작"
+restore(){ echo; sec "TEARDOWN: opcd 정지 → etc + 고객 IP 리스트 파일 복원 → opcd 시작"
   # §8 reset 이 보드를 재부팅하므로(#164) 여기서 ssh 가 닿지 않을 수 있다. 복원이 확인되지 않으면
   # FAIL(비0 종료)로 알리고 etc.testbak(원본)은 타겟에 남긴다 — 다음 실행의 SETUP 이 그것을 보고 중단한다.
-  # 고객 파일은 opcd 가 재시작하기 전에 되돌린다(재시작 때 etc 기록과 다르면 그 파일이 목록으로 채택된다). 스냅샷이
-  # 있으면 cp -a 로 모드·소유자까지 복사하고, 없었으면(표식) 지운다. 고객 파일 복원이 확인되기 전에는 etc 를 건드리지 않는다.
-  local r; r=$(vhl_ssh 'E=/usr/local/opc/etc; U=/home/admin/iplist.txt; B=/usr/local/opc/iplist.user.testbak; A=/usr/local/opc/iplist.user.absent; if [ -d $E.testbak ]; then u=none; if [ -e $B ]; then cp -a $B $U && u=ok; elif [ -e $A ]; then rm -f $U && u=ok; fi; if [ $u = ok ]; then rm -rf $E && { mv $E.testbak $E || cp -a $E.testbak $E; } && rm -f $B $A && echo restore-ok; else echo "고객 파일 복원 미확인 — etc 보존"; fi; else echo "testbak 없음 — etc 보존"; fi; systemctl restart opcd; sleep 1; echo restored=$(systemctl is-active opcd)' 2>&1 | tr '\n' ' ')
+  # opcd 를 먼저 멈춘 뒤 되돌린다: opcd 는 종료하면서 대기 중인 저장을 마저 쓰고 고객 파일로 미러링하므로,
+  # 도는 채로 복원하면 그 쓰기가 복원한 파일을 덮어쓸 수 있다. 고객 파일은 opcd 가 다시 뜨기 전에 되돌린다(뜰 때
+  # etc 기록과 다르면 그 파일이 목록으로 채택된다). 스냅샷이 있으면 cp -a 로 모드·소유자까지 복사하고, 없었으면(표식)
+  # 지운다. 고객 파일 복원이 확인되기 전에는 etc 를 건드리지 않는다.
+  local r; r=$(vhl_ssh 'E=/usr/local/opc/etc; U=/home/admin/iplist.txt; B=/usr/local/opc/iplist.user.testbak; A=/usr/local/opc/iplist.user.absent; systemctl stop opcd; if [ -d $E.testbak ]; then u=none; if [ -e $B ]; then cp -a $B $U && u=ok; elif [ -e $A ]; then rm -f $U && u=ok; fi; if [ $u = ok ]; then rm -rf $E && { mv $E.testbak $E || cp -a $E.testbak $E; } && rm -f $B $A && echo restore-ok; else echo "고객 파일 복원 미확인 — etc 보존"; fi; else echo "testbak 없음 — etc 보존"; fi; systemctl start opcd; sleep 1; echo restored=$(systemctl is-active opcd)' 2>&1 | tr '\n' ' ')
   echo "  $r"
   $VHL logout >/dev/null 2>&1 || true
   case "$r" in *restore-ok*|*"testbak 없음"*) ;;
-    *) printf '  \033[31mFAIL\033[0m  etc·고객 파일 복원 미확인 — 타겟에 etc.testbak, iplist.user.testbak/iplist.user.absent(원본)이 남아 있을 수 있다. 보드가 올라온 뒤 수동 복원: cd /usr/local/opc && (iplist.user.testbak 이 있으면 cp -a iplist.user.testbak /home/admin/iplist.txt, iplist.user.absent 가 있으면 rm -f /home/admin/iplist.txt) && rm -rf etc && mv etc.testbak etc && rm -f iplist.user.testbak iplist.user.absent && systemctl restart opcd (etc 가 남아 있으면 mv 만으로는 etc/etc.testbak 으로 중첩된다).\n'; exit 1 ;;
+    *) printf '  \033[31mFAIL\033[0m  etc·고객 파일 복원 미확인 — 타겟에 etc.testbak, iplist.user.testbak/iplist.user.absent(원본)이 남아 있을 수 있다. 보드가 올라온 뒤 수동 복원: systemctl stop opcd && cd /usr/local/opc && (iplist.user.testbak 이 있으면 cp -a iplist.user.testbak /home/admin/iplist.txt, iplist.user.absent 가 있으면 rm -f /home/admin/iplist.txt) && rm -rf etc && mv etc.testbak etc && rm -f iplist.user.testbak iplist.user.absent && systemctl start opcd (etc 가 남아 있으면 mv 만으로는 etc/etc.testbak 으로 중첩된다).\n'; exit 1 ;;
   esac; }
 trap restore EXIT
 
