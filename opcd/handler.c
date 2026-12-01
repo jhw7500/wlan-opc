@@ -1507,10 +1507,15 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
     uint16_t result = OPC_RESULT_OK, err = OPC_ERR_NONE;
     opc_set_ip_config_list_req_t req;
 
-    /* Frame-shape checks (0x0017 / 0x0003) deliberately precede the login
-     * check: they are protocol-level properties of the datagram itself,
+    /* The frame-shape check (0x0017) deliberately precedes the login
+     * check: it is a protocol-level property of the datagram itself,
      * independent of any session, mirroring every handler's unpack-first
-     * ordering. #216: such a frame may have carried entries, so when it comes
+     * ordering. A bad-length datagram never reaches this handler: the receive
+     * loop routes it to opcd_reject_bad_length, which answers only the session
+     * owner (NG 0x0003) and, for a SetIpConfigList request header, discards
+     * the owner's open flow there (#218); the `urc != 0` -> 0x0003 branch
+     * below is a defensive fallback the receive path does not reach.
+     * #216: such a frame may have carried entries, so when it comes
      * from the logged-in session owner the open flow is discarded (a later
      * END would otherwise commit a partial list); from anyone else it changes
      * nothing, so a non-owner cannot destroy the owner's flow. */
@@ -1622,7 +1627,8 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
             /* One NVRAM write per request, after the last commit — the final
              * in-memory list is what reaches disk either way (this also trims
              * the per-commit write churn noted in PERF-004). Only an all-OK
-             * request gets here, so the ack is always the deferred one. */
+             * request gets here, so the ack is the deferred one unless the
+             * async writer is unavailable (synchronous fallback: answered at once). */
             bool deferred = false;
             opc_store_outcome_t outcome = OPC_STORE_UNCHANGED;
             int prc = persist_ip_list(st, ip, port, seq, reservation, false,
@@ -2391,6 +2397,12 @@ void opcd_reject_bad_length(opcd_state_t *st, const uint8_t *frame,
      * than the 64 B common header, which opc_header_unpack would insist on. */
     if (!frame || valid_len < OPC_FIXED_HEADER_SIZE ||
         opc_fixed_header_unpack(frame, valid_len, &hdr) != 0) return;
+    /* #218: a bad-length SetIpConfigList request from the session owner may
+     * have carried entries, so its NG discards the open flow exactly like the
+     * handler's 0x0017 path (a later END would commit a partial list). */
+    if (hdr.command_type == OPC_CMD_REQUEST &&
+        hdr.req_indication_id == OPC_REQ_SET_IP_CONFIG_LIST)
+        ip_flow_discard(st);
     uint8_t resp[OPC_FRAME_MAX];
     ssize_t n;
     /* Request IDs share their values with Indication IDs (0x0001/0x0002), so
