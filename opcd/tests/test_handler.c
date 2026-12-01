@@ -291,6 +291,51 @@ static uint16_t do_set_ip_entry(opcd_state_t *st, uint32_t cip,
     return ack.result;
 }
 
+/* Pack a multi-entry SetIpConfigList request (n entries), dispatch, return the
+ * ack result; error cause lands in g_last_iplist_err. 0xFFFB when the frame
+ * could not be built. */
+static uint16_t do_set_ip_multi(opcd_state_t *st, uint32_t cip,
+                                const opc_ipcfg_entry_t *es, size_t n)
+{
+    opc_set_ip_config_list_req_t req;
+    memset(&req, 0, sizeof req);
+    req.entry_count = n;
+    for (size_t i = 0; i < n; i++) req.entries[i] = es[i];
+
+    uint8_t frame[OPC_FRAME_MAX];
+    ssize_t fn = opc_set_ip_config_list_req_pack(frame, sizeof frame, 8, &req);
+    if (fn <= 0) return 0xFFFB;
+
+    uint8_t resp[OPC_FRAME_MAX];
+    ssize_t rlen = 0;
+    if (opcd_dispatch(st, frame, (size_t)fn, cip, 5000, resp, sizeof resp, &rlen) != 0)
+        return 0xFFFE;
+
+    opc_set_ip_config_list_ack_t ack;
+    if (opc_set_ip_config_list_ack_unpack(resp, (size_t)rlen, &ack) != 0) return 0xFFFD;
+    g_last_iplist_err = ack.error_cause;
+    return ack.result;
+}
+
+/* One valid /24 entry (ip_host) for the multi-entry helper. */
+static opc_ipcfg_entry_t mk_ip_entry(uint16_t flag, uint16_t slot, uint32_t ip_host)
+{
+    opc_ipcfg_entry_t e;
+    memset(&e, 0, sizeof e);
+    e.boundary_flag = flag;
+    e.list_number   = slot;
+    e.ip_address    = ip_host;
+    e.subnet_mask   = 0xFFFFFF00u;
+    return e;
+}
+
+static unsigned iplist_count_present(const opcd_ip_list_t *l)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < OPC_IPCFG_LIST_MAX_SLOTS; i++) n += l->present[i] ? 1u : 0u;
+    return n;
+}
+
 /* Pack a SetRadioConfig request (SINGLE, 11AX/20MHz, given WLAN#1 freq/ch),
  * dispatch, return ack result; error cause lands in g_last_radio_err. */
 /* Rev1.01 (#102): SetRadioConfig names a SCAN band + channel bitmap instead of
@@ -1071,10 +1116,13 @@ int main(void)
     init_state(&st, OPC_PASSWORD_DEFAULT);
     (void)do_login(&st, CIP, OPC_PASSWORD_DEFAULT);
     stub_apply_ip_reset();
-    (void)do_set_ip_list(&st, CIP, 1, OPC_LIST_BOUNDARY_START, 0xC0A80165);
-    (void)do_set_ip_list(&st, CIP, 1, OPC_LIST_BOUNDARY_END, 0xC0A80165);
-    (void)do_set_ip_list(&st, CIP, 2, OPC_LIST_BOUNDARY_START, 0xC0A80166);
-    (void)do_set_ip_list(&st, CIP, 2, OPC_LIST_BOUNDARY_END, 0xC0A80166);
+    {   /* #216: one flow holding both slots (a later flow would replace the list) */
+        opc_ipcfg_entry_t two[2] = {
+            mk_ip_entry(OPC_LIST_BOUNDARY_START, 1, 0xC0A80165),
+            mk_ip_entry(OPC_LIST_BOUNDARY_END, 2, 0xC0A80166),
+        };
+        (void)do_set_ip_multi(&st, CIP, two, 2);
+    }
     (void)do_change_ip(&st, CIP, 1);
     ASSERT(do_logout(&st, CIP) == OPC_RESULT_OK, "#43 P2h: A logout arms commit");
     (void)do_login(&st, CIP, OPC_PASSWORD_DEFAULT);    /* B logs in, armed pending */
@@ -1148,26 +1196,26 @@ int main(void)
         close(cli);
     }
 
-    /* 14b. SetIPConfigList merges into the committed list (spec §3.3.6 "갱신"):
-     *      a later START..END cycle naming only slot 2 must not erase slot 1. */
+    /* 14b. #216: SetIpConfigList REPLACES the list wholesale. A later flow that
+     *      names only slot 2 leaves slot 2 alone in the list; slot 1 is gone. */
     init_state(&st, OPC_PASSWORD_DEFAULT);
     (void)do_login(&st, CIP, OPC_PASSWORD_DEFAULT);
     r = do_set_ip_list(&st, CIP, 1, OPC_LIST_BOUNDARY_START, 0xC0A80165 /*192.168.1.101*/);
-    ASSERT(r == OPC_RESULT_OK, "merge: cycle A start (slot 1) ok");
+    ASSERT(r == OPC_RESULT_OK, "replace: flow A start (slot 1) ok");
     r = do_set_ip_list(&st, CIP, 2, OPC_LIST_BOUNDARY_END, 0xC0A80166 /*192.168.1.102*/);
-    ASSERT(r == OPC_RESULT_OK, "merge: cycle A commit (slot 2) ok");
+    ASSERT(r == OPC_RESULT_OK, "replace: flow A commit (slot 2) ok");
     ASSERT(st.ip_list.present[0] == 1 && st.ip_list.present[1] == 1,
-           "merge: cycle A committed slots 1+2");
+           "replace: flow A committed slots 1+2");
     r = do_set_ip_list(&st, CIP, 2, OPC_LIST_BOUNDARY_START, 0xC0A80199 /*192.168.1.153*/);
-    ASSERT(r == OPC_RESULT_OK, "merge: cycle B start (slot 2) ok");
+    ASSERT(r == OPC_RESULT_OK, "replace: flow B start (slot 2) ok");
+    ASSERT(st.ip_list.present[0] == 1, "replace: staged flow B is not visible before END");
     r = do_set_ip_list(&st, CIP, 2, OPC_LIST_BOUNDARY_END, 0xC0A80199);
-    ASSERT(r == OPC_RESULT_OK, "merge: cycle B commit (slot 2) ok");
-    ASSERT(st.ip_list.present[0] == 1 &&
-           st.ip_list.slots[0].ip_address == 0xC0A80165,
-           "merge: slot 1 survives a cycle that does not name it");
+    ASSERT(r == OPC_RESULT_OK, "replace: flow B commit (slot 2) ok");
+    ASSERT(st.ip_list.present[0] == 0 && st.ip_list.slots[0].ip_address == 0,
+           "replace: slot 1 is gone after a flow that does not name it");
     ASSERT(st.ip_list.present[1] == 1 &&
            st.ip_list.slots[1].ip_address == 0xC0A80199,
-           "merge: slot 2 updated by cycle B");
+           "replace: slot 2 holds flow B's entry");
 
     /* 14c. A17: CONTINUE/END without a prior START must NG with 0x0018 and
      *      record nothing; a following normal cycle is unaffected. */
@@ -1187,7 +1235,7 @@ int main(void)
            "A17: normal START..END cycle unaffected");
 
     /* 14d. #107 Rev1.01 §4.3.6: List Boundary 0x0003 (시작 및 완료) commits in a
-     *      SINGLE frame — seed from the committed list (merge), apply the entry,
+     *      SINGLE frame — start from an empty list (#216), apply the entry,
      *      commit + persist to NVRAM, all in one entry. */
     init_state(&st, OPC_PASSWORD_DEFAULT);
     st.paths.ip_list_user = g_iplist_user_path;   /* #194: the customer file too */
@@ -1200,13 +1248,13 @@ int main(void)
     ASSERT(!st.ip_list_staging_active, "0x0003: staging closed after single-frame commit");
     ASSERT(st.ip_list.present[4] == 1 && st.ip_list.slots[4].ip_address == 0xC0A80205,
            "0x0003: slot 5 committed in one frame");
-    ASSERT(st.ip_list.present[0] == 1 && st.ip_list.slots[0].ip_address == 0xC0A80165,
-           "0x0003: prior slot 1 survives (seed/merge from committed list)");
+    ASSERT(st.ip_list.present[0] == 0 && st.ip_list.slots[0].ip_address == 0,
+           "0x0003: prior slot 1 is gone (#216 replacement, not merge)");
     {
         static opcd_ip_list_t disk_list;
         ASSERT(read_disk_iplist(g_iplist_path, &disk_list) == 0 &&
                disk_list.present[4] == 1 && disk_list.slots[4].ip_address == 0xC0A80205 &&
-               disk_list.present[0] == 1,
+               disk_list.present[0] == 0,
                "0x0003: single-frame commit persisted to NVRAM (비휘발 기록)");
         static char own_text[OPC_IPLIST_TEXT_MAX + 1], user_text[OPC_IPLIST_TEXT_MAX + 1];
         ssize_t on = opc_store_read_all(g_iplist_path, own_text, sizeof own_text);
@@ -1259,7 +1307,9 @@ int main(void)
      *      multi-entry frame. One request = [START_END(slot 7), CONTINUE(slot 8)]:
      *      slot 7 commits, then the CONTINUE finds staging closed → NG 0x0018 and
      *      slot 8 is not committed (same seed/commit/close as the single-entry
-     *      path, verified within one frame). */
+     *      path, verified within one frame). #216: that CONTINUE is an error,
+     *      so the request as a whole changes nothing — the START_END entry
+     *      before it is NOT committed. */
     init_state(&st, OPC_PASSWORD_DEFAULT);
     (void)do_login(&st, CIP, OPC_PASSWORD_DEFAULT);
     {
@@ -1281,8 +1331,8 @@ int main(void)
         (void)opc_set_ip_config_list_ack_unpack(rp, (size_t)rl, &mack);
         ASSERT(mack.result == OPC_RESULT_NG && mack.error_cause == OPC_ERR_LIST_SEQUENCE,
                "0x0003 multi-entry: a trailing CONTINUE → NG 0x0018");
-        ASSERT(st.ip_list.present[6] == 1 && st.ip_list.slots[6].ip_address == 0xC0A80207,
-               "0x0003 multi-entry: the START_END entry committed before the bad CONTINUE");
+        ASSERT(st.ip_list.present[6] == 0 && st.ip_list.slots[6].ip_address == 0,
+               "0x0003 multi-entry: NG request commits nothing, even the START_END before the bad CONTINUE (#216)");
         ASSERT(st.ip_list.present[7] == 0,
                "0x0003 multi-entry: the stray CONTINUE committed nothing");
     }
@@ -1533,8 +1583,8 @@ int main(void)
 
         ent.ip_address      = 0;                      /* 0.0.0.0 — unset device IP */
         r = do_set_ip_entry(&st, CIP, &ent);
-        ASSERT(r == OPC_RESULT_OK,
-               "D1: 0.0.0.0 device IP → OK, clears the slot (#163; was 0x0011 under Rev1.01 Q9)");
+        ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_IPCFG_IP,
+               "D1: 0.0.0.0 device IP → NG 0x0011 (#216; #163 slot clear removed)");
 
         ent.ip_address      = 0xC0A80165u;            /* /32 P2P: off-block GW ok */
         ent.subnet_mask     = 0xFFFFFFFFu;
@@ -1883,11 +1933,10 @@ int main(void)
                disk_list.slots[1].ip_address == 0xC0A80166,
                "async set-ip-list: committed list on disk");
 
-        /* 18. NG-after-commit: a frame that commits (START..END) and then
-         *     fails (slot out of range) acks NG immediately, while the
-         *     committed list still reaches NVRAM through the queue (no-ack
-         *     job) — never via an in-line write that could interleave with
-         *     an in-flight worker job on the same temp file. */
+        /* 18. NG-after-commit (#216): a frame that commits (START..END) and
+         *     then fails (slot out of range) acks NG immediately and commits
+         *     nothing — no write is queued and the list stays as test 17
+         *     left it, in memory and on disk. */
         memset(&lreq, 0, sizeof lreq);
         lreq.entry_count              = 3;
         lreq.entries[0].boundary_flag = OPC_LIST_BOUNDARY_START;
@@ -1907,16 +1956,17 @@ int main(void)
         ASSERT(opc_set_ip_config_list_ack_unpack(resp, (size_t)rlen, &lack) == 0 &&
                lack.result == OPC_RESULT_NG,
                "NG-after-commit: ack carries the entry error");
-        ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0,
-               "NG-after-commit: queued no-ack write completed");
+        ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 300) != 0,
+               "NG-after-commit: no write is queued (#216)");
         opcd_store_async_on_ready(&st);
         ASSERT(wait_fd_readable(cli, 300) != 0,
                "NG-after-commit: no duplicate deferred ack sent");
         memset(&disk_list, 0, sizeof disk_list);
         ASSERT(read_disk_iplist(g_iplist_path, &disk_list) == 0 &&
                disk_list.present[0] == 1 &&
-               disk_list.slots[0].ip_address == 0xC0A80170,
-               "NG-after-commit: committed list reached NVRAM via queue");
+               disk_list.slots[0].ip_address == 0xC0A80165 &&
+               st.ip_list.present[0] && st.ip_list.slots[0].ip_address == 0xC0A80165,
+               "NG-after-commit: memory and NVRAM keep the list from before the request");
 
         /* 19. Queue pressure must not permanently reject configuration.
          * Admission may leave a full-queue request unaccepted; a client
@@ -3086,7 +3136,7 @@ int main(void)
         }
 
         st.store_async = NULL;
-        /* ---- #163 follow-up (PR #170 advisory): a slot clear whose NVRAM write
+        /* ---- #216 (was #163 follow-up, PR #170 advisory): a replacement that drops a slot, whose NVRAM write
          * is still in flight is already in pending_ip_list; a Logout racing the
          * unacknowledged clear must not apply the reserved slot ---- */
         {
@@ -3107,45 +3157,88 @@ int main(void)
             zfn   = opc_set_ip_config_list_req_pack(zf, sizeof zf, 90, &zq);
             zrlen = -1;
             zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
-            ASSERT(zdrc == 0 && zrlen == 0, "#163 async: slot 2 set, ack deferred");
-            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0, "#163 async: slot 2 write completed");
+            ASSERT(zdrc == 0 && zrlen == 0, "#216 async: slot 2 set, ack deferred");
+            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0, "#216 async: slot 2 write completed");
             opcd_store_async_on_ready(&st);
-            ASSERT(wait_fd_readable(cli, 5000) == 0, "#163 async: slot 2 ack arrived");
+            ASSERT(wait_fd_readable(cli, 5000) == 0, "#216 async: slot 2 ack arrived");
             zrn = recv(cli, zrx, sizeof zrx, 0);
-            ASSERT(zrn > 0 && st.ip_list.present[1], "#163 async: slot 2 committed");
-            ASSERT(do_change_ip(&st, LOOP, 2) == OPC_RESULT_OK, "#163 async: ChangeIp(2) reserved");
+            ASSERT(zrn > 0 && st.ip_list.present[1], "#216 async: slot 2 committed");
+            ASSERT(do_change_ip(&st, LOOP, 2) == OPC_RESULT_OK, "#216 async: ChangeIp(2) reserved");
 
-            memset(&zq, 0, sizeof zq);                       /* IP 0.0.0.0 = clear slot 2 */
+            memset(&zq, 0, sizeof zq);                       /* replacement carrying only slot 3 -> slot 2 dropped */
             zq.entry_count              = 1;
             zq.entries[0].boundary_flag = OPC_LIST_BOUNDARY_START_END;
-            zq.entries[0].list_number   = 2;
+            zq.entries[0].list_number   = 3;
+            zq.entries[0].ip_address    = 0xC0A80167;
+            zq.entries[0].subnet_mask   = 0xFFFFFF00u;
             zfn   = opc_set_ip_config_list_req_pack(zf, sizeof zf, 91, &zq);
             zrlen = -1;
             zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
-            ASSERT(zdrc == 0 && zrlen == 0, "#163 async: slot clear accepted, ack deferred (write in flight)");
+            ASSERT(zdrc == 0 && zrlen == 0, "#216 async: slot clear accepted, ack deferred (write in flight)");
             ASSERT(st.ip_list.present[1] && !st.pending_ip_list.present[1],
-                   "#163 async: committed list still has slot 2, the pending list does not");
-            ASSERT(do_logout(&st, LOOP) == OPC_RESULT_OK, "#163 async: Logout while the clear is in flight");
+                   "#216 async: committed list still has slot 2, the pending list does not");
+            ASSERT(do_logout(&st, LOOP) == OPC_RESULT_OK, "#216 async: Logout while the clear is in flight");
             opcd_apply_pending_ip_change(&st);
             ASSERT(stub_apply_ip_calls() == 0 && !st.ip_change_commit_armed &&
                    st.ip_change_pending && st.ip_change_logout_deferred,
-                   "#163 async: Logout defers the decision while the clear is in flight -> nothing armed or applied");
+                   "#216 async: Logout defers the decision while the clear is in flight -> nothing armed or applied");
             ASSERT(do_login(&st, LOOP, OPC_PASSWORD_DEFAULT) == OPC_RESULT_OK &&
                    st.ip_change_pending && st.ip_change_logout_deferred && st.ip_change_list_no == 2,
-                   "#163 async: the Logout-committed change survives a fresh Login in the deferred window");
+                   "#216 async: the Logout-committed change survives a fresh Login in the deferred window");
             ASSERT(do_change_ip(&st, LOOP, 2) == OPC_RESULT_NG &&
                    g_last_chgip_err == OPC_ERR_IP_CHANGE_CONFLICT,
-                   "#163 async: a new session cannot re-stage ChangeIp while the deferred decision is open");
-            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0, "#163 async: clear write completed");
+                   "#216 async: a new session cannot re-stage ChangeIp while the deferred decision is open");
+            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0, "#216 async: clear write completed");
             opcd_store_async_on_ready(&st);
             opcd_apply_pending_ip_change(&st);
             ASSERT(stub_apply_ip_calls() == 0 && !st.ip_change_commit_armed &&
                    !st.ip_change_pending && st.ip_change_list_no == 0 && !st.ip_change_logout_deferred,
-                   "#163 async: the committed clear cancels the reserved change (on_ready skip, slot cleared) -> IP change not applied");
-            ASSERT(st.logged_in, "#163 async: with nothing applied, the session logged in during the window stays");
-            ASSERT(wait_fd_readable(cli, 5000) == 0, "#163 async: deferred clear ack arrived");
+                   "#216 async: the committed clear cancels the reserved change (on_ready skip, slot cleared) -> IP change not applied");
+            ASSERT(st.logged_in, "#216 async: with nothing applied, the session logged in during the window stays");
+            ASSERT(wait_fd_readable(cli, 5000) == 0, "#216 async: deferred clear ack arrived");
             zrn = recv(cli, zrx, sizeof zrx, 0);
-            ASSERT(zrn > 0 && !st.ip_list.present[1], "#163 async: slot 2 cleared in the committed list after completion");
+            ASSERT(zrn > 0 && !st.ip_list.present[1], "#216 async: slot 2 cleared in the committed list after completion");
+
+            /* a write in flight whose request ended with a trailing open flow
+             * ([START_END 3, START 4]): the owner's malformed frame before the
+             * completion discards that flow, so the completion does not
+             * re-open it. The committed part and its ack are untouched. */
+            init_state(&st, OPC_PASSWORD_DEFAULT);
+            st.udp_fd      = srv;
+            st.store_async = sa;
+            (void)do_login(&st, LOOP, OPC_PASSWORD_DEFAULT);
+            memset(&zq, 0, sizeof zq);
+            zq.entry_count              = 2;
+            zq.entries[0].boundary_flag = OPC_LIST_BOUNDARY_START_END;
+            zq.entries[0].list_number   = 3;
+            zq.entries[0].ip_address    = 0xC0A80167;
+            zq.entries[0].subnet_mask   = 0xFFFFFF00u;
+            zq.entries[1].boundary_flag = OPC_LIST_BOUNDARY_START;
+            zq.entries[1].list_number   = 4;
+            zq.entries[1].ip_address    = 0xC0A80168;
+            zq.entries[1].subnet_mask   = 0xFFFFFF00u;
+            zfn   = opc_set_ip_config_list_req_pack(zf, sizeof zf, 93, &zq);
+            zrlen = -1;
+            zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
+            ASSERT(zdrc == 0 && zrlen == 0 && st.pending_ip_staging_active,
+                   "#216 async/shape: write in flight with a trailing open flow");
+            zfn   = opc_frame_build(zf, sizeof zf, OPC_CMD_REQUEST,
+                                    OPC_REQ_SET_IP_CONFIG_LIST, 94, 56, NULL, 0);
+            zrlen = -1;
+            zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
+            ASSERT(zdrc == 0 && zrlen > 0, "#216 async/shape: owner's 0-entry frame answered NG at once");
+            ASSERT(!st.pending_ip_staging_active,
+                   "#216 async/shape: the in-flight write's trailing flow is discarded");
+            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0,
+                   "#216 async/shape: in-flight write completed");
+            opcd_store_async_on_ready(&st);
+            ASSERT(wait_fd_readable(cli, 5000) == 0, "#216 async/shape: the original's ack arrived");
+            zrn = recv(cli, zrx, sizeof zrx, 0);
+            ASSERT(zrn > 0 && st.ip_list.present[2] && !st.ip_list.present[3] &&
+                   iplist_count_present(&st.ip_list) == 1,
+                   "#216 async/shape: the committed list is the in-flight one");
+            ASSERT(!st.ip_list_staging_active,
+                   "#216 async/shape: no flow is open after the completion");
 
             /* the clear's write FAILS: the committed list keeps slot 2, so the
              * deferred decision arms the reserved change from the committed
@@ -3165,46 +3258,48 @@ int main(void)
             zfn   = opc_set_ip_config_list_req_pack(zf, sizeof zf, 92, &zq);
             zrlen = -1;
             zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
-            ASSERT(zdrc == 0 && zrlen == 0, "#163 async/fail: slot 2 set, ack deferred");
-            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0, "#163 async/fail: slot 2 write completed");
+            ASSERT(zdrc == 0 && zrlen == 0, "#216 async/fail: slot 2 set, ack deferred");
+            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0, "#216 async/fail: slot 2 write completed");
             opcd_store_async_on_ready(&st);
-            ASSERT(wait_fd_readable(cli, 5000) == 0, "#163 async/fail: slot 2 ack arrived");
+            ASSERT(wait_fd_readable(cli, 5000) == 0, "#216 async/fail: slot 2 ack arrived");
             zrn = recv(cli, zrx, sizeof zrx, 0);
-            ASSERT(zrn > 0 && st.ip_list.present[1], "#163 async/fail: slot 2 committed");
-            ASSERT(do_change_ip(&st, LOOP, 2) == OPC_RESULT_OK, "#163 async/fail: ChangeIp(2) reserved");
+            ASSERT(zrn > 0 && st.ip_list.present[1], "#216 async/fail: slot 2 committed");
+            ASSERT(do_change_ip(&st, LOOP, 2) == OPC_RESULT_OK, "#216 async/fail: ChangeIp(2) reserved");
             char zbad[160];
             snprintf(zbad, sizeof zbad, "no_such_dir_%d/iplist", (int)getpid());
             st.paths.ip_list = zbad;                         /* the clear's NVRAM write will fail */
-            memset(&zq, 0, sizeof zq);                       /* IP 0.0.0.0 = clear slot 2 */
+            memset(&zq, 0, sizeof zq);                       /* replacement carrying only slot 3 -> slot 2 dropped */
             zq.entry_count              = 1;
             zq.entries[0].boundary_flag = OPC_LIST_BOUNDARY_START_END;
-            zq.entries[0].list_number   = 2;
+            zq.entries[0].list_number   = 3;
+            zq.entries[0].ip_address    = 0xC0A80167;
+            zq.entries[0].subnet_mask   = 0xFFFFFF00u;
             zfn   = opc_set_ip_config_list_req_pack(zf, sizeof zf, 93, &zq);
             zrlen = -1;
             zdrc  = opcd_dispatch(&st, zf, (size_t)zfn, LOOP, cli_port, zr, sizeof zr, &zrlen);
-            ASSERT(zdrc == 0 && zrlen == 0, "#163 async/fail: slot clear accepted, ack deferred");
-            ASSERT(do_logout(&st, LOOP) == OPC_RESULT_OK, "#163 async/fail: Logout while the clear is in flight");
+            ASSERT(zdrc == 0 && zrlen == 0, "#216 async/fail: slot clear accepted, ack deferred");
+            ASSERT(do_logout(&st, LOOP) == OPC_RESULT_OK, "#216 async/fail: Logout while the clear is in flight");
             opcd_apply_pending_ip_change(&st);
-            ASSERT(stub_apply_ip_calls() == 0 && st.ip_change_logout_deferred, "#163 async/fail: decision deferred");
+            ASSERT(stub_apply_ip_calls() == 0 && st.ip_change_logout_deferred, "#216 async/fail: decision deferred");
             ASSERT(do_login(&st, LOOP, OPC_PASSWORD_DEFAULT) == OPC_RESULT_OK &&
                    st.ip_change_pending && st.ip_change_logout_deferred && st.ip_change_list_no == 2,
-                   "#163 async/fail: a fresh Login in the deferred window keeps the Logout-committed change");
-            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0, "#163 async/fail: clear write completed (failed)");
+                   "#216 async/fail: a fresh Login in the deferred window keeps the Logout-committed change");
+            ASSERT(wait_fd_readable(opc_store_async_event_fd(sa), 5000) == 0, "#216 async/fail: clear write completed (failed)");
             opcd_store_async_on_ready(&st);
             ASSERT(st.ip_list.present[1] && st.ip_change_commit_armed && !st.ip_change_logout_deferred &&
                    st.ip_change_armed_entry.ip_address == 0xC0A80166,
-                   "#163 async/fail: the failed clear keeps slot 2 committed -> reserved change armed from the committed entry");
+                   "#216 async/fail: the failed clear keeps slot 2 committed -> reserved change armed from the committed entry");
             opcd_apply_pending_ip_change(&st);
             ASSERT(stub_apply_ip_calls() == 1 && stub_apply_ip_last_ip() == 0xC0A80166,
-                   "#163 async/fail: the reserved change is applied with the committed entry");
+                   "#216 async/fail: the reserved change is applied with the committed entry");
             ASSERT(!st.logged_in,
-                   "#163 async/fail: the session logged in during the deferred window is ended by the apply (it was bound to the old address)");
-            ASSERT(wait_fd_readable(cli, 5000) == 0, "#163 async/fail: deferred clear ack arrived");
+                   "#216 async/fail: the session logged in during the deferred window is ended by the apply (it was bound to the old address)");
+            ASSERT(wait_fd_readable(cli, 5000) == 0, "#216 async/fail: deferred clear ack arrived");
             zrn = recv(cli, zrx, sizeof zrx, 0);
             opc_set_ip_config_list_ack_t zack;
             ASSERT(zrn > 0 && opc_set_ip_config_list_ack_unpack(zrx, (size_t)zrn, &zack) == 0 &&
                    zack.result == OPC_RESULT_NG && zack.error_cause == OPC_ERR_NVRAM,
-                   "#163 async/fail: the clear's deferred ack is NG/NVRAM");
+                   "#216 async/fail: the clear's deferred ack is NG/NVRAM");
             st.paths.ip_list = g_iplist_path;
 
             /* the deferred-window apply itself FAILS: the address did not move,
@@ -3227,11 +3322,11 @@ int main(void)
             st.ip_change_commit_armed = true;
             opcd_apply_pending_ip_change(&st);
             ASSERT(stub_apply_ip_calls() == 1 && stub_apply_ip_last_ip() == 0xC0A80166,
-                   "#163 async/apply-fail: the armed change was attempted once");
+                   "#216 async/apply-fail: the armed change was attempted once");
             ASSERT(st.logged_in && st.indication_enabled,
-                   "#163 async/apply-fail: a failed apply leaves the session logged in during the deferred window and its indication (the address did not move)");
+                   "#216 async/apply-fail: a failed apply leaves the session logged in during the deferred window and its indication (the address did not move)");
             ASSERT(!st.ip_change_commit_armed && !st.ip_change_pending && st.ip_change_armed_no == 0,
-                   "#163 async/apply-fail: the failed commit is cleared, not retried");
+                   "#216 async/apply-fail: the failed commit is cleared, not retried");
             stub_apply_ip_set_fail(0);
         }
 
@@ -4188,88 +4283,283 @@ int main(void)
     }
 
 
-    /* ---- #163: SetIpConfigList IP 0.0.0.0 clears the slot ---- */
+    /* ---- #216: SetIpConfigList replaces the list wholesale; device IP 0.0.0.0
+     *      is an error; an erroring entry discards the flow; an NG request
+     *      leaves the stored list (memory and file) as it was ---- */
     {
+        static char file_before[OPC_IPLIST_TEXT_MAX + 1], file_after[OPC_IPLIST_TEXT_MAX + 1];
         opc_ipcfg_entry_t z;
         memset(&z, 0, sizeof z);                       /* ip 0.0.0.0 */
         z.boundary_flag = OPC_LIST_BOUNDARY_START_END;
         z.list_number   = 2;
-        z.subnet_mask   = 0x00000001u;                 /* invalid mask, ignored */
-        z.default_gateway = 0x7F000001u;               /* loopback GW, ignored */
-        z.ntp_server    = 0xFFFFFFFFu;                 /* invalid NTP, ignored */
-        memset(z.essid, '!', sizeof z.essid);          /* unterminated + bad charset */
+        z.subnet_mask   = 0xFFFFFF00u;
 
+        /* seed 1,2,3 through three START_END requests (replace each time, so
+         * use one multi-entry flow instead) */
         init_state(&st, OPC_PASSWORD_DEFAULT);
         (void)do_login(&st, CIP, OPC_PASSWORD_DEFAULT);
-        (void)do_set_ip_list(&st, CIP, 1, OPC_LIST_BOUNDARY_START_END, 0xC0A80165);
-        (void)do_set_ip_list(&st, CIP, 2, OPC_LIST_BOUNDARY_START_END, 0xC0A80166);
-        ASSERT(st.ip_list.present[0] && st.ip_list.present[1], "#163: slots 1,2 written");
-        r = do_set_ip_entry(&st, CIP, &z);
-        ASSERT(r == OPC_RESULT_OK, "#163: IP 0.0.0.0 entry accepted (clears the slot)");
-        ASSERT(!st.ip_list.present[1] && st.ip_list.slots[1].ip_address == 0,
-               "#163: cleared slot is empty in memory");
-        ASSERT(st.ip_list.present[0] && st.ip_list.slots[0].ip_address == 0xC0A80165,
-               "#163: other slots untouched by the clear");
         {
-            opcd_ip_list_t disk_list;
+            opc_ipcfg_entry_t seed[3] = {
+                mk_ip_entry(OPC_LIST_BOUNDARY_START, 1, 0xC0A80165),
+                mk_ip_entry(OPC_LIST_BOUNDARY_CONTINUE, 2, 0xC0A80166),
+                mk_ip_entry(OPC_LIST_BOUNDARY_END, 3, 0xC0A80167),
+            };
+            ASSERT(do_set_ip_multi(&st, CIP, seed, 3) == OPC_RESULT_OK &&
+                   st.ip_list.present[0] && st.ip_list.present[1] && st.ip_list.present[2],
+                   "#216: one request START,CONTINUE,END stores slots 1,2,3");
+        }
+
+        /* acceptance 1: START_END carrying only number 2 -> memory and file hold only 2 */
+        r = do_set_ip_list(&st, CIP, 2, OPC_LIST_BOUNDARY_START_END, 0xC0A80199);
+        ASSERT(r == OPC_RESULT_OK, "#216: START_END with only number 2 accepted");
+        ASSERT(!st.ip_list.present[0] && st.ip_list.present[1] && !st.ip_list.present[2] &&
+               st.ip_list.slots[1].ip_address == 0xC0A80199,
+               "#216: memory holds only number 2");
+        {
+            static opcd_ip_list_t disk_list;
             memset(&disk_list, 0xAA, sizeof disk_list);
             ASSERT(read_disk_iplist(g_iplist_path, &disk_list) == 0 &&
-                   !disk_list.present[1] && disk_list.present[0],
-                   "#163: the cleared slot is what is persisted");
+                   !disk_list.present[0] && disk_list.present[1] && !disk_list.present[2] &&
+                   disk_list.slots[1].ip_address == 0xC0A80199,
+                   "#216: the saved file holds only number 2");
         }
-        r = do_change_ip(&st, CIP, 2);
+        r = do_change_ip(&st, CIP, 1);
         ASSERT(r == OPC_RESULT_NG && g_last_chgip_err == OPC_ERR_SLOT_EMPTY,
-               "#163: ChangeIp to a cleared slot -> 0x0011");
+               "#216: ChangeIp to a list number with no stored data -> 0x0011");
 
+        /* acceptance 2: flow split across requests stores every number received, nothing else */
+        r = do_set_ip_list(&st, CIP, 5, OPC_LIST_BOUNDARY_START, 0xC0A80205);
+        ASSERT(r == OPC_RESULT_OK && st.ip_list.present[1], "#216: split flow START ok, old list intact");
+        r = do_set_ip_list(&st, CIP, 7, OPC_LIST_BOUNDARY_CONTINUE, 0xC0A80207);
+        ASSERT(r == OPC_RESULT_OK, "#216: split flow CONTINUE ok");
+        r = do_set_ip_list(&st, CIP, 9, OPC_LIST_BOUNDARY_END, 0xC0A80209);
+        ASSERT(r == OPC_RESULT_OK, "#216: split flow END ok");
+        ASSERT(st.ip_list.present[4] && st.ip_list.present[6] && st.ip_list.present[8] &&
+               iplist_count_present(&st.ip_list) == 3,
+               "#216: a split flow stores exactly the numbers received (5,7,9)");
+
+        /* acceptance 3: cut before END (Logout) -> previous list unchanged */
+        r = do_set_ip_list(&st, CIP, 11, OPC_LIST_BOUNDARY_START, 0xC0A8020B);
+        ASSERT(r == OPC_RESULT_OK, "#216: new flow START ok");
+        ASSERT(do_logout(&st, CIP) == OPC_RESULT_OK, "#216: Logout cuts the flow");
+        (void)do_login(&st, CIP, OPC_PASSWORD_DEFAULT);
+        r = do_set_ip_list(&st, CIP, 12, OPC_LIST_BOUNDARY_END, 0xC0A8020C);
+        ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_LIST_SEQUENCE &&
+               st.ip_list.present[4] && st.ip_list.present[6] && st.ip_list.present[8] &&
+               iplist_count_present(&st.ip_list) == 3,
+               "#216: flow cut by Logout leaves the previous list unchanged");
+
+        /* acceptance 5: device IP 0.0.0.0 -> NG 0x0011, list unchanged (and the
+         * other fields are validated as usual: no more "ignored") */
+        memset(file_before, 0, sizeof file_before);
+        (void)opc_store_read_all(g_iplist_path, file_before, sizeof file_before - 1);
+        r = do_set_ip_entry(&st, CIP, &z);
+        ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_IPCFG_IP,
+               "#216: device IP 0.0.0.0 -> NG 0x0011");
+        ASSERT(iplist_count_present(&st.ip_list) == 3 && st.ip_list.present[4],
+               "#216: 0.0.0.0 entry leaves the list unchanged");
+        memset(file_after, 0, sizeof file_after);
+        (void)opc_store_read_all(g_iplist_path, file_after, sizeof file_after - 1);
+        ASSERT(strcmp(file_before, file_after) == 0, "#216: 0.0.0.0 entry leaves the file unchanged");
         z.list_number = 0;
         r = do_set_ip_entry(&st, CIP, &z);
         ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_SLOT_RANGE,
-               "#163: zero-IP entry still gets the slot-range check (0)");
+               "#216: slot range is checked before the IP value (0)");
         z.list_number = OPC_IPCFG_LIST_MAX_SLOTS + 1;
         r = do_set_ip_entry(&st, CIP, &z);
         ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_SLOT_RANGE,
-               "#163: zero-IP entry still gets the slot-range check (21)");
-        z.list_number = 2;
-        z.boundary_flag = OPC_LIST_BOUNDARY_END;
+               "#216: slot range is checked before the IP value (129)");
+
+        /* acceptance 6: START, CONTINUE, then a request with an erroring entry ->
+         * immediate NG; the following END -> 0x0018; stored list unchanged */
+        r = do_set_ip_list(&st, CIP, 21, OPC_LIST_BOUNDARY_START, 0xC0A80215);
+        ASSERT(r == OPC_RESULT_OK, "#216: err-flow START ok");
+        r = do_set_ip_list(&st, CIP, 22, OPC_LIST_BOUNDARY_CONTINUE, 0xC0A80216);
+        ASSERT(r == OPC_RESULT_OK, "#216: err-flow CONTINUE ok");
+        z.list_number = 23;
+        z.boundary_flag = OPC_LIST_BOUNDARY_CONTINUE;
         r = do_set_ip_entry(&st, CIP, &z);
+        ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_IPCFG_IP,
+               "#216: erroring entry mid-flow -> immediate NG 0x0011");
+        ASSERT(!st.ip_list_staging_active, "#216: the erroring entry discarded the flow");
+        r = do_set_ip_list(&st, CIP, 24, OPC_LIST_BOUNDARY_END, 0xC0A80218);
         ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_LIST_SEQUENCE,
-               "#163: zero-IP END without START still -> 0x0018");
+               "#216: END after the discarded flow -> 0x0018");
+        ASSERT(iplist_count_present(&st.ip_list) == 3 && st.ip_list.present[4] &&
+               st.ip_list.present[6] && st.ip_list.present[8],
+               "#216: stored list unchanged after the failed flow");
 
-        /* multi-frame cycle: START clears slot 1, END writes slot 3 -> both commit */
-        z.list_number = 1;
-        z.boundary_flag = OPC_LIST_BOUNDARY_START;
-        ASSERT(do_set_ip_entry(&st, CIP, &z) == OPC_RESULT_OK,
-               "#163: zero-IP START opens a cycle");
-        ASSERT(st.ip_list.present[0], "#163: staged clear not visible before END");
-        (void)do_set_ip_list(&st, CIP, 3, OPC_LIST_BOUNDARY_END, 0xC0A80167);
-        ASSERT(!st.ip_list.present[0] && st.ip_list.present[2] &&
-               st.ip_list.slots[2].ip_address == 0xC0A80167,
-               "#163: END commits the staged clear together with slot 3");
+        /* slot-range error discards the flow too */
+        r = do_set_ip_list(&st, CIP, 21, OPC_LIST_BOUNDARY_START, 0xC0A80215);
+        ASSERT(r == OPC_RESULT_OK && st.ip_list_staging_active, "#216: START reopens");
+        r = do_set_ip_list(&st, CIP, 0, OPC_LIST_BOUNDARY_CONTINUE, 0xC0A80216);
+        ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_SLOT_RANGE &&
+               !st.ip_list_staging_active,
+               "#216: slot-range error discards the flow");
+        /* so does a plain value error (netmask) */
+        r = do_set_ip_list(&st, CIP, 21, OPC_LIST_BOUNDARY_START, 0xC0A80215);
+        ASSERT(r == OPC_RESULT_OK && st.ip_list_staging_active, "#216: START reopens (2)");
+        {
+            opc_ipcfg_entry_t bad = mk_ip_entry(OPC_LIST_BOUNDARY_CONTINUE, 22, 0xC0A80216);
+            bad.subnet_mask = 0xFF00FF00u;
+            r = do_set_ip_entry(&st, CIP, &bad);
+            ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_IPCFG_NETMASK &&
+                   !st.ip_list_staging_active,
+                   "#216: value error discards the flow");
+        }
 
-        /* ChangeIp reserved, slot cleared before Logout -> not applied, logged */
+        /* acceptance 7: after an error, resending from START stores normally */
+        r = do_set_ip_list(&st, CIP, 3, OPC_LIST_BOUNDARY_START, 0xC0A80167);
+        ASSERT(r == OPC_RESULT_OK, "#216: resend START ok");
+        r = do_set_ip_list(&st, CIP, 4, OPC_LIST_BOUNDARY_END, 0xC0A80168);
+        ASSERT(r == OPC_RESULT_OK && iplist_count_present(&st.ip_list) == 2 &&
+               st.ip_list.present[2] && st.ip_list.present[3],
+               "#216: after an error, a flow resent from START stores normally (3,4 only)");
+
+        /* acceptance 9: [..., END, <erroring entry>] in ONE request -> NG, nothing
+         * committed in memory, nothing written to the file */
+        memset(file_before, 0, sizeof file_before);
+        (void)opc_store_read_all(g_iplist_path, file_before, sizeof file_before - 1);
+        {
+            opc_ipcfg_entry_t mix[3] = {
+                mk_ip_entry(OPC_LIST_BOUNDARY_START, 40, 0xC0A80228),
+                mk_ip_entry(OPC_LIST_BOUNDARY_END, 41, 0xC0A80229),
+                z,
+            };
+            mix[2].list_number = 42;
+            mix[2].boundary_flag = OPC_LIST_BOUNDARY_START_END;
+            r = do_set_ip_multi(&st, CIP, mix, 3);
+            ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_IPCFG_IP,
+                   "#216: [START, END, erroring entry] -> NG 0x0011");
+            ASSERT(iplist_count_present(&st.ip_list) == 2 && st.ip_list.present[2] &&
+                   st.ip_list.present[3] && !st.ip_list.present[39] && !st.ip_list.present[40],
+                   "#216: NG request commits nothing in memory");
+            memset(file_after, 0, sizeof file_after);
+            (void)opc_store_read_all(g_iplist_path, file_after, sizeof file_after - 1);
+            ASSERT(strcmp(file_before, file_after) == 0, "#216: NG request writes nothing to the file");
+            ASSERT(!st.ip_list_staging_active, "#216: NG request leaves no open flow");
+        }
+
+        /* acceptance 4: save failure (NVRAM) -> previous list unchanged */
+        {
+            char zbad[160];
+            snprintf(zbad, sizeof zbad, "no_such_dir_%d/iplist", (int)getpid());
+            st.paths.ip_list = zbad;
+            r = do_set_ip_list(&st, CIP, 9, OPC_LIST_BOUNDARY_START_END, 0xC0A80209);
+            ASSERT(r == OPC_RESULT_NG && g_last_iplist_err == OPC_ERR_NVRAM,
+                   "#216: save failure -> NG NVRAM");
+            ASSERT(iplist_count_present(&st.ip_list) == 2 && st.ip_list.present[2] &&
+                   st.ip_list.present[3] && !st.ip_list.present[8],
+                   "#216: save failure leaves the previous list unchanged");
+            st.paths.ip_list = g_iplist_path;
+        }
+
+        /* zero-entry request: body is empty -> NG 0x0017, never an empty list */
+        {
+            uint8_t zf[OPC_FRAME_MAX], zr[OPC_FRAME_MAX];
+            ssize_t zfn = opc_frame_build(zf, sizeof zf, OPC_CMD_REQUEST,
+                                          OPC_REQ_SET_IP_CONFIG_LIST, 77, 56, NULL, 0);
+            ssize_t zrl = 0;
+            ASSERT(zfn > 0, "#216: zero-entry frame built");
+            (void)opcd_dispatch(&st, zf, (size_t)zfn, CIP, 5000, zr, sizeof zr, &zrl);
+            opc_set_ip_config_list_ack_t zack;
+            ASSERT(zrl > 0 && opc_set_ip_config_list_ack_unpack(zr, (size_t)zrl, &zack) == 0 &&
+                   zack.result == OPC_RESULT_NG && zack.error_cause == OPC_ERR_IPCFG_LIST_SIZE,
+                   "#216: a request with 0 entries -> NG 0x0017");
+            ASSERT(iplist_count_present(&st.ip_list) == 2 && st.ip_list.present[2] &&
+                   st.ip_list.present[3],
+                   "#216: a 0-entry request never empties the list");
+        }
+
+        /* a frame answered NG for its SHAPE (0x0017; 0x0003 is unreachable through
+         * opcd_dispatch, whose frame parse drops the same malformed frames) from the session
+         * owner discards the open flow: a body-less frame may have carried
+         * entries, so the later END must not commit a partial list. A
+         * non-owner / logged-out sender never destroys the owner's flow. */
+        {
+            static char sf_before[OPC_IPLIST_TEXT_MAX + 1], sf_after[OPC_IPLIST_TEXT_MAX + 1];
+            uint8_t bf[OPC_FRAME_MAX], br[OPC_FRAME_MAX];
+            ssize_t bfn, brl = 0;
+            opc_set_ip_config_list_ack_t back;
+
+            bfn = opc_frame_build(bf, sizeof bf, OPC_CMD_REQUEST,
+                                  OPC_REQ_SET_IP_CONFIG_LIST, 78, 56, NULL, 0);
+            ASSERT(bfn > 0, "#216 shape: 0-entry frame built");
+
+            memset(sf_before, 0, sizeof sf_before);
+            (void)opc_store_read_all(g_iplist_path, sf_before, sizeof sf_before - 1);
+
+            /* a: owner, 0-entry frame (0x0017) */
+            ASSERT(do_set_ip_list(&st, CIP, 51, OPC_LIST_BOUNDARY_START, 0xC0A80233) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#216 shape a: START opens a flow");
+            brl = 0;
+            (void)opcd_dispatch(&st, bf, (size_t)bfn, CIP, 5000, br, sizeof br, &brl);
+            ASSERT(brl > 0 && opc_set_ip_config_list_ack_unpack(br, (size_t)brl, &back) == 0 &&
+                   back.result == OPC_RESULT_NG && back.error_cause == OPC_ERR_IPCFG_LIST_SIZE,
+                   "#216 shape a: owner's 0-entry frame -> NG 0x0017");
+            ASSERT(!st.ip_list_staging_active, "#216 shape a: the owner's 0x0017 frame discarded the flow");
+            ASSERT(do_set_ip_list(&st, CIP, 52, OPC_LIST_BOUNDARY_END, 0xC0A80234) == OPC_RESULT_NG &&
+                   g_last_iplist_err == OPC_ERR_LIST_SEQUENCE,
+                   "#216 shape a: END after the discarded flow -> 0x0018");
+            memset(sf_after, 0, sizeof sf_after);
+            (void)opc_store_read_all(g_iplist_path, sf_after, sizeof sf_after - 1);
+            ASSERT(iplist_count_present(&st.ip_list) == 2 && st.ip_list.present[2] &&
+                   st.ip_list.present[3] && strcmp(sf_before, sf_after) == 0,
+                   "#216 shape a: stored list and file unchanged");
+
+            /* c: a non-owner's malformed frame gets the frame-level NG and leave the owner's flow */
+            ASSERT(do_set_ip_list(&st, CIP, 51, OPC_LIST_BOUNDARY_START, 0xC0A80233) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#216 shape c: owner START opens a flow");
+            brl = 0;
+            (void)opcd_dispatch(&st, bf, (size_t)bfn, CIP + 1, 5000, br, sizeof br, &brl);
+            ASSERT(brl > 0 && opc_set_ip_config_list_ack_unpack(br, (size_t)brl, &back) == 0 &&
+                   back.result == OPC_RESULT_NG && back.error_cause == OPC_ERR_IPCFG_LIST_SIZE,
+                   "#216 shape c: non-owner's 0-entry frame -> frame-level NG 0x0017");
+            ASSERT(st.ip_list_staging_active, "#216 shape c: the owner's flow is still open");
+            ASSERT(do_set_ip_list(&st, CIP, 52, OPC_LIST_BOUNDARY_END, 0xC0A80234) == OPC_RESULT_OK &&
+                   iplist_count_present(&st.ip_list) == 2 && st.ip_list.present[50] &&
+                   st.ip_list.present[51] && !st.ip_list_staging_active,
+                   "#216 shape c: the owner's END then commits normally (51,52)");
+
+            /* d: nobody logged in -> frame-level NG, no state change */
+            ASSERT(do_set_ip_list(&st, CIP, 53, OPC_LIST_BOUNDARY_START, 0xC0A80235) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#216 shape d: START opens a flow");
+            st.logged_in = false;
+            brl = 0;
+            (void)opcd_dispatch(&st, bf, (size_t)bfn, CIP, 5000, br, sizeof br, &brl);
+            ASSERT(brl > 0 && opc_set_ip_config_list_ack_unpack(br, (size_t)brl, &back) == 0 &&
+                   back.result == OPC_RESULT_NG && back.error_cause == OPC_ERR_IPCFG_LIST_SIZE,
+                   "#216 shape d: logged-out 0-entry frame -> frame-level NG 0x0017");
+            ASSERT(st.ip_list_staging_active && iplist_count_present(&st.ip_list) == 2 &&
+                   st.ip_list.present[50] && st.ip_list.present[51],
+                   "#216 shape d: no state change when nobody is logged in");
+            st.logged_in = true;
+        }
+
+        /* ChangeIp reserved, slot dropped by a later replacement before Logout ->
+         * not applied, logged */
         init_state(&st, OPC_PASSWORD_DEFAULT);
         (void)do_login(&st, CIP, OPC_PASSWORD_DEFAULT);
         stub_apply_ip_reset();
         (void)do_set_ip_list(&st, CIP, 2, OPC_LIST_BOUNDARY_START_END, 0xC0A80166);
-        ASSERT(do_change_ip(&st, CIP, 2) == OPC_RESULT_OK, "#163: ChangeIp(2) reserved");
-        z.list_number = 2;
-        z.boundary_flag = OPC_LIST_BOUNDARY_START_END;
-        ASSERT(do_set_ip_entry(&st, CIP, &z) == OPC_RESULT_OK,
-               "#163: reserved slot cleared before Logout");
+        ASSERT(do_change_ip(&st, CIP, 2) == OPC_RESULT_OK, "#216: ChangeIp(2) reserved");
+        ASSERT(do_set_ip_list(&st, CIP, 3, OPC_LIST_BOUNDARY_START_END, 0xC0A80167) == OPC_RESULT_OK &&
+               !st.ip_list.present[1],
+               "#216: replacement without number 2 drops the reserved slot");
         {
             const char *lp = "test_handler_log163.tmp";
             int sv = cap_begin(lp);
-            ASSERT(do_logout(&st, CIP) == OPC_RESULT_OK, "#163: logout ok");
+            ASSERT(do_logout(&st, CIP) == OPC_RESULT_OK, "#216: logout ok");
             opcd_apply_pending_ip_change(&st);
             cap_end(sv);
             ASSERT(stub_apply_ip_calls() == 0,
-                   "#163: cleared reserved slot -> no IP change after Logout");
+                   "#216: dropped reserved slot -> no IP change after Logout");
             ASSERT(file_has(lp, "cleared before Logout"),
-                   "#163: skipped apply is logged");
+                   "#216: skipped apply is logged");
             unlink(lp);
         }
         ASSERT(!st.ip_change_commit_armed && !st.ip_change_pending,
-               "#163: skipped commit leaves no armed/pending state");
+               "#216: skipped commit leaves no armed/pending state");
     }
 
     /* ---- #167: the idle timer follows every command from the session IP ---- */

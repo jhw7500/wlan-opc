@@ -5,7 +5,8 @@
 #   RADIO_APPLY=1 bash scripts/test-all.sh   # set-radio OK 실적용까지 (동일 freq 재적용/자기복구) ⚠️콘솔권장
 #   §8 reset 은 보드를 **재부팅**한다(#164): boot_id 변경·opcd·basic-info 복귀를 RESET_REBOOT_WAIT_S(기본 180)초까지 기다린다.
 #
-# 안전장치: 시작 시 타겟 /usr/local/opc/etc 를 스냅샷, 종료(정상/중단) 시 복원 + opcd 재시작.
+# 안전장치: 시작 시 타겟 /usr/local/opc/etc 와 고객 IP 리스트 파일(/home/admin/iplist.txt)을 스냅샷,
+# 종료(정상/중단) 시 복원 + opcd 재시작.
 # 링크위험(자기절단)으로 스킵: WlanStatusChange/ApDisconnect/FaultDetect (사유 출력).
 # Roaming(0x04)은 notify 경로(#64/#83, 링크 무영향)로 능동 검증(§9).
 set -u
@@ -27,23 +28,31 @@ skipn(){ printf '  SKIP  %s  (%s)\n' "$1" "$2"; skip=$((skip+1)); }
 # 스냅샷 실패(타겟 오프라인/ssh 오류/cp 실패) 시 즉시 중단 — 트랩 설정 전이므로 타겟 무변경.
 # 복원은 반드시 백업(etc.testbak) 존재 확인 후에만 rm -rf — 백업 없이 etc를 지우면
 # 타겟 설정 디렉토리가 통째로 유실된다 (PR #65 리뷰: Codex P1 + Gemini CRITICAL).
-sec "SETUP: etc 스냅샷"
-# 이전 실행의 etc.testbak 이 남아 있으면 그것이 원본일 수 있다(§8 재부팅 중 복원 실패, #164) — 덮어쓰지 않고 중단.
-snap=$(vhl_ssh 'if [ -e /usr/local/opc/etc.testbak ]; then echo leftover-backup; elif cp -a /usr/local/opc/etc /usr/local/opc/etc.testbak; then echo snapshot-ok; else rm -rf /usr/local/opc/etc.testbak; echo snapshot-failed; fi' 2>&1 | tail -1)
+sec "SETUP: etc + 고객 IP 리스트 파일 스냅샷"
+# 고객 파일(/home/admin/iplist.txt)은 SetIpConfigList 커밋마다 etc 밖에 미러링되고, opcd 재시작 때 etc 의 기록
+# (iplist.user.last)과 다르면 그 파일이 목록으로 채택된다(opcd_iplist_load). etc 만 되돌리면 시험 목록이 남으므로
+# 같은 원격 명령 안에서 함께 스냅샷한다: 있으면 /usr/local/opc/iplist.user.testbak 에 복사, 없었으면 표식
+# /usr/local/opc/iplist.user.absent. etc.testbak 은 etc 로 되돌려 옮겨지므로 그 안이 아니라 형제 경로에 둔다.
+# 이전 실행의 etc.testbak·고객 파일 스냅샷이 남아 있으면 그것이 원본일 수 있다(§8 재부팅 중 복원 실패, #164) — 덮어쓰지 않고 중단.
+snap=$(vhl_ssh 'E=/usr/local/opc/etc; U=/home/admin/iplist.txt; B=/usr/local/opc/iplist.user.testbak; A=/usr/local/opc/iplist.user.absent; if [ -e $E.testbak ] || [ -e $B ] || [ -e $A ]; then echo leftover-backup; elif cp -a $E $E.testbak && { if [ -e $U ]; then cp -a $U $B; else : > $A; fi; }; then echo snapshot-ok; else rm -rf $E.testbak $B $A; echo snapshot-failed; fi' 2>&1 | tail -1)
 echo "  $snap"
 case "$snap" in
   snapshot-ok) ;;
-  leftover-backup) echo "  이전 실행의 복원이 끝나지 않았다(etc.testbak 잔존 — 원본일 수 있음). 타겟에서 내용을 확인한 뒤 cd /usr/local/opc && rm -rf etc && mv etc.testbak etc && systemctl restart opcd 로 수동 복원하고 재실행. 중단(타겟 미변경)"; exit 1 ;;
+  leftover-backup) echo "  이전 실행의 복원이 끝나지 않았다(etc.testbak 또는 고객 파일 스냅샷 잔존 — 원본일 수 있음). 타겟에서 내용을 확인한 뒤 systemctl stop opcd && cd /usr/local/opc && (iplist.user.testbak 이 있으면 cp -a iplist.user.testbak /home/admin/iplist.txt, iplist.user.absent 가 있으면 rm -f /home/admin/iplist.txt) && rm -rf etc && mv etc.testbak etc && rm -f iplist.user.testbak iplist.user.absent && systemctl start opcd 로 수동 복원하고 재실행. 중단(타겟 미변경)"; exit 1 ;;
   *) echo "  스냅샷 실패(부분 복사본은 삭제됨) — 중단(타겟 미변경)"; exit 1 ;;
 esac
-restore(){ echo; sec "TEARDOWN: etc 복원 + opcd 재시작"
+restore(){ echo; sec "TEARDOWN: opcd 정지 → etc + 고객 IP 리스트 파일 복원 → opcd 시작"
   # §8 reset 이 보드를 재부팅하므로(#164) 여기서 ssh 가 닿지 않을 수 있다. 복원이 확인되지 않으면
   # FAIL(비0 종료)로 알리고 etc.testbak(원본)은 타겟에 남긴다 — 다음 실행의 SETUP 이 그것을 보고 중단한다.
-  local r; r=$(vhl_ssh 'if [ -d /usr/local/opc/etc.testbak ]; then rm -rf /usr/local/opc/etc && { mv /usr/local/opc/etc.testbak /usr/local/opc/etc || cp -a /usr/local/opc/etc.testbak /usr/local/opc/etc; } && echo restore-ok; else echo "testbak 없음 — etc 보존"; fi; systemctl restart opcd; sleep 1; echo restored=$(systemctl is-active opcd)' 2>&1 | tr '\n' ' ')
+  # opcd 를 먼저 멈춘 뒤 되돌린다: opcd 는 종료하면서 대기 중인 저장을 마저 쓰고 고객 파일로 미러링하므로,
+  # 도는 채로 복원하면 그 쓰기가 복원한 파일을 덮어쓸 수 있다. 고객 파일은 opcd 가 다시 뜨기 전에 되돌린다(뜰 때
+  # etc 기록과 다르면 그 파일이 목록으로 채택된다). 스냅샷이 있으면 cp -a 로 모드·소유자까지 복사하고, 없었으면(표식)
+  # 지운다. 고객 파일 복원이 확인되기 전에는 etc 를 건드리지 않는다.
+  local r; r=$(vhl_ssh 'E=/usr/local/opc/etc; U=/home/admin/iplist.txt; B=/usr/local/opc/iplist.user.testbak; A=/usr/local/opc/iplist.user.absent; systemctl stop opcd; if [ -d $E.testbak ]; then u=none; if [ -e $B ]; then cp -a $B $U && u=ok; elif [ -e $A ]; then rm -f $U && u=ok; fi; if [ $u = ok ]; then rm -rf $E && { mv $E.testbak $E || cp -a $E.testbak $E; } && rm -f $B $A && echo restore-ok; else echo "고객 파일 복원 미확인 — etc 보존"; fi; else echo "testbak 없음 — etc 보존"; fi; systemctl start opcd; sleep 1; echo restored=$(systemctl is-active opcd)' 2>&1 | tr '\n' ' ')
   echo "  $r"
   $VHL logout >/dev/null 2>&1 || true
   case "$r" in *restore-ok*|*"testbak 없음"*) ;;
-    *) printf '  \033[31mFAIL\033[0m  etc 복원 미확인 — 타겟에 etc.testbak(원본)이 남아 있을 수 있다. 보드가 올라온 뒤 수동 복원: cd /usr/local/opc && rm -rf etc && mv etc.testbak etc && systemctl restart opcd (etc 가 남아 있으면 mv 만으로는 etc/etc.testbak 으로 중첩된다).\n'; exit 1 ;;
+    *) printf '  \033[31mFAIL\033[0m  etc·고객 파일 복원 미확인 — 타겟에 etc.testbak, iplist.user.testbak/iplist.user.absent(원본)이 남아 있을 수 있다. 보드가 올라온 뒤 수동 복원: systemctl stop opcd && cd /usr/local/opc && (iplist.user.testbak 이 있으면 cp -a iplist.user.testbak /home/admin/iplist.txt, iplist.user.absent 가 있으면 rm -f /home/admin/iplist.txt) && rm -rf etc && mv etc.testbak etc && rm -f iplist.user.testbak iplist.user.absent && systemctl start opcd (etc 가 남아 있으면 mv 만으로는 etc/etc.testbak 으로 중첩된다).\n'; exit 1 ;;
   esac; }
 trap restore EXIT
 
@@ -95,6 +104,7 @@ $VHL login --password "$PW" >/dev/null 2>&1
 
 # ============ 5. SetIpConfigList (백업/복원) ============
 sec "5. SetIpConfigList"
+# (이 절의 커밋은 etc 와 고객 파일 /home/admin/iplist.txt 를 모두 바꾼다 — 둘 다 SETUP 스냅샷에서 TEARDOWN 이 되돌린다.)
 # slot1은 §6의 ChangeIp 커밋 대상이 될 수 있는 슬롯이므로 ESSID/GW/NTP를 미설정으로 둔다.
 # ESSID가 비어 있지 않으면 커밋이 platform_nxp.c의 `slot->essid[0] != '\\0'` 게이트를 통과해
 # run_opc_wlan_apply()로 그 ESSID를 mlan0(하드코딩)에 적용하고 무선을 끊는다. GW/NTP 는 0이 아니면
@@ -115,6 +125,11 @@ chk "set-ip-list START(slot1) → OK"          "OK"           $VHL set-ip-list -
 # 25가 비어 있다"는 타겟 상태에 기대는 조건부 보장일 뿐이다.
 chk "change-ip (END 전) → NG 0x0012 conflict" "0x0012"      $VHL change-ip --slot 0
 chk "set-ip-list 비연속 netmask → NG 0x0012"  "0x0012"      $VHL set-ip-list --slot 2 --flag cont --ip 10.0.0.60 --mask 0.255.0.0 --gw 10.0.0.1 --ntp 10.0.0.2 --essid testnet
+# #216: 값 오류 항목은 응답을 NG 로 하고 흐름을 버린다 — 이어지는 END 는 0x0018 이므로 START 부터 다시 보낸다.
+# 커밋은 목록 전체를 이 흐름의 항목으로 교체한다(보내지 않은 번호는 사라진다). 이 스위트는 끝에서
+# TEARDOWN 이 /usr/local/opc/etc 와 고객 파일(/home/admin/iplist.txt)을
+# SETUP 스냅샷으로 되돌려 보드의 원래 목록이 돌아온다.
+chk "set-ip-list START(slot1) 재송 → OK"      "OK"          $VHL set-ip-list --slot 1 --flag start --ip 10.0.0.50 --mask 255.255.255.0 --gw 0.0.0.0 --ntp 0.0.0.0 --essid ""
 chk "set-ip-list END(slot1) → OK commit"      "OK"          $VHL set-ip-list --slot 1 --flag end --ip 10.0.0.50 --mask 255.255.255.0 --gw 0.0.0.0 --ntp 0.0.0.0 --essid ""
 chk "set-ip-list start_end(slot3) 단일프레임 → OK" "OK"       $VHL set-ip-list --slot 3 --flag start_end --ip 10.0.0.70 --mask 255.255.255.0 --gw 10.0.0.1 --ntp 10.0.0.2 --essid testnet
 

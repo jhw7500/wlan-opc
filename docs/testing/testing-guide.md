@@ -715,6 +715,8 @@ Network(0x0004) 사용률은 무선 인터페이스가 쓰는 **채널의 점유
 - **세션 = 소스 IP로 식별** → 같은 호스트의 연속 vhlctl 호출은 로그인 유지. **idle(기본 300s)** 초과 시 자동 로그아웃.
 - `device-info`의 `ip_address`는 기본 **eth0 기준**(무선 IP와 별개), `opc.conf::device_ip_iface = mlan0`이면 **mlan0 기준**(옵션 X/mlan0-IP 토폴로지용 — change-ip 적용 대상도 함께 전환). 선택된 인터페이스가 down/IP 미보유(무선 미접속 포함)이면 `0.0.0.0` — 관리평면의 실상태를 그대로 보고.
 - **상태변경 명령 주의**: `set-password`/`set-ip-list`/`set-radio`는 `/usr/local/opc/etc`에 영구 저장
+  (`set-ip-list`는 목록을 **통째로 교체**한다(#216) — START..END 흐름에서 보낸 번호만 남고 나머지는 지워지며,
+  vhlctl은 한 번에 항목 1개만 보내므로 여러 번호를 함께 두려면 START·cont·end를 이어서 보낸다. 시험 전 `iplist.txt`를 백업한다)
   (set-radio는 wpa_supplicant conf의 freq를 실제 수정). `change-ip`는 nxp 백엔드에서 eth0 관리 IP를
   `ip addr`로 **실제 변경**(런타임만 — reboot 시 22-eth0.network로 복원되는 휘발성, wifi_init.sh의 mlan /32는 보존).
   리스트의 Gateway(0.0.0.0 제외)는 관리 IF의 기본 경로(`ip route replace default`), NTP(0.0.0.0 제외)는

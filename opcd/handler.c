@@ -195,8 +195,8 @@ static bool valid_opc_charset(const char *s)
  * prohibition, so GW=0 is spec-compliant; the ntp cause (0x0014) lists
  * 0.0.0.0 as invalid but Rev1.01 adds "(미설정값 제외)", so NTP=0 as "unset"
  * is spec-compliant too (Rev1.00 had this as a deviation — #35). The device
- * IP 0.0.0.0 is the unset value too, but it never reaches this function: such
- * an entry clears its slot instead (#163, handle_set_ip_config_list). */
+ * IP is different: 0.0.0.0 is rejected here with 0x0011 (#216; #163 had made
+ * it clear the slot, which is no longer a SetIpConfigList meaning). */
 static uint16_t ipcfg_entry_error(const opc_ipcfg_entry_t *e, bool essid_terminated)
 {
     if (!valid_ipcfg_addr(e->ip_address))     return OPC_ERR_IPCFG_IP;        /* 0x0011 */
@@ -244,7 +244,7 @@ static void emit_ack(ssize_t *rlen, ssize_t packed)
 static_assert(OPC_IPLIST_TEXT_MAX <= OPC_STORE_ASYNC_DATA_MAX,
               "largest persisted blob (the IP list text, #194) must fit an async store job");
 /* Admission must have both one ACK slot and one writer slot before any
- * mutation. A no-ACK partial IP commit still consumes a writer slot. */
+ * mutation. */
 static_assert(OPCD_PENDING_ACK_MAX == OPC_STORE_ASYNC_QUEUE_DEPTH,
               "pending ACK capacity must match writer capacity");
 
@@ -1058,7 +1058,8 @@ static int handle_login(opcd_state_t *st, const uint8_t *frame, size_t flen,
 
 /* The Logout-time decision for a reserved ChangeIp (#43/#163): re-check the
  * reserved slot against the COMMITTED list and either skip the apply (the slot
- * was emptied by a SetIpConfigList between ChangeIp and Logout) or snapshot
+ * was dropped by a replacing SetIpConfigList between ChangeIp and Logout, #216)
+ * or snapshot
  * the entry and arm the commit the main loop applies. Called by handle_logout
  * when no IP-list write is in flight, otherwise by opcd_store_async_on_ready
  * once that write's outcome has been reconciled into ip_list. */
@@ -1066,9 +1067,10 @@ static void arm_ip_change_from_committed(opcd_state_t *st)
 {
     uint16_t n = st->ip_change_list_no;
     if (n >= 1 && n <= OPC_IPCFG_LIST_MAX_SLOTS && !st->ip_list.present[n - 1]) {
-        /* #163: the reserved slot was emptied (SetIpConfigList with IP
-         * 0.0.0.0) between ChangeIp and this Logout — re-check before
-         * arming, like the 0x0050 clash re-check, and skip the apply. */
+        /* #163/#216: the reserved slot is gone (a SetIpConfigList flow that
+         * did not send this list number replaced the list) between ChangeIp
+         * and this Logout — re-check before arming, like the 0x0050 clash
+         * re-check, and skip the apply. */
         fprintf(stderr,
                 "opcd: logout: IP change slot %u cleared before Logout — not applied\n", n);
         OLOG_WARN("exec: IP change skipped (slot=%u cleared before Logout)", n);
@@ -1487,6 +1489,17 @@ static int handle_set_password(opcd_state_t *st, const uint8_t *frame, size_t fl
     return 0;
 }
 
+/* #216: drop the open SetIpConfigList flow — the live staging, and the
+ * trailing flow an in-flight deferred write would publish on completion.
+ * The write's committed part (pending_ip_list) and its ack are untouched. */
+static void ip_flow_discard(opcd_state_t *st)
+{
+    memset(&st->ip_list_staging, 0, sizeof st->ip_list_staging);
+    st->ip_list_staging_active = false;
+    memset(&st->pending_ip_staging, 0, sizeof st->pending_ip_staging);
+    st->pending_ip_staging_active = false;
+}
+
 static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, size_t flen,
                                      uint32_t ip, uint16_t port, uint8_t *resp, size_t rcap,
                                      ssize_t *rlen, uint16_t seq)
@@ -1497,8 +1510,13 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
     /* Frame-shape checks (0x0017 / 0x0003) deliberately precede the login
      * check: they are protocol-level properties of the datagram itself,
      * independent of any session, mirroring every handler's unpack-first
-     * ordering. */
+     * ordering. #216: such a frame may have carried entries, so when it comes
+     * from the logged-in session owner the open flow is discarded (a later
+     * END would otherwise commit a partial list); from anyone else it changes
+     * nothing, so a non-owner cannot destroy the owner's flow. */
     int urc = opc_set_ip_config_list_req_unpack(frame, flen, &req);
+    if (urc != 0 && session_owns(st, ip))
+        ip_flow_discard(st);
     if (urc == OPC_UNPACK_ERR_LIST_SIZE) {
         /* §3.3.6 0x0017: body is not 64×n (n=1..20) — list-size violation (D1) */
         result = OPC_RESULT_NG; err = OPC_ERR_IPCFG_LIST_SIZE;
@@ -1533,6 +1551,13 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
             emit_ack(rlen, opc_set_ip_config_list_ack_pack(resp, rcap, seq, &ack));
             return 0;
         }
+        /* #216: a flow REPLACES the list wholesale. START / START_END opens
+         * an empty staging list, END / START_END makes the staged entries the
+         * committed list, and a list number the flow did not send is gone.
+         * Any entry error discards the flow (staging cleared, inactive — the
+         * host resends from START) and the request as a whole changes
+         * nothing: no commit and no write, even when an earlier entry of the
+         * same request had already closed a flow. */
         bool committed = false;
         opcd_ip_list_t candidate = st->ip_list;
         opcd_ip_list_t staging = st->ip_list_staging;
@@ -1543,29 +1568,22 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
                 result = OPC_RESULT_NG; err = OPC_ERR_SLOT_RANGE;
                 break;
             }
-            /* #163: IP 0.0.0.0 = unset; the entry empties its slot and its other
-             * fields (Mask/GW/NTP/ESSID) are not validated. The slot-range check
-             * above and the boundary-flag rules below still apply. */
-            const bool clear_slot = (e->ip_address == 0);
-            uint16_t verr = clear_slot ? 0
-                : ipcfg_entry_error(e, (req.essid_terminated_mask >> i) & 1u);
+            /* §3.3.6 value validation (D1) — entry rejected before any
+             * staging mutation. A device IP of 0.0.0.0 is 0x0011 here. */
+            uint16_t verr = ipcfg_entry_error(e, (req.essid_terminated_mask >> i) & 1u);
             if (verr != 0) {
-                /* §3.3.6 value validation (D1) — entry rejected before any
-                 * staging mutation. */
                 result = OPC_RESULT_NG; err = verr;
                 break;
             }
             uint16_t flag = e->boundary_flag;
             if (flag == OPC_LIST_BOUNDARY_START ||
                 flag == OPC_LIST_BOUNDARY_START_END) {
-                /* Fresh sequence: seed staging from the committed list so the
-                 * END commit only updates the slots named in this cycle (spec
-                 * §3.3.6: "指定された番号のリストを更新する" — merge, not
-                 * wholesale replace). This also drops any stale staging from
-                 * a prior incomplete cycle. 0x0003 (시작 및 완료) opens and
-                 * closes in this one entry — it seeds here and commits below
-                 * (#107, Rev1.01 §4.3.6 그림 4-6 single-frame commit). */
-                staging = candidate;
+                /* Fresh sequence: staging starts EMPTY, so the END commit
+                 * leaves exactly the entries of this flow. This also drops
+                 * any stale staging from a prior incomplete cycle. 0x0003
+                 * (시작 및 완료) opens and closes in this one entry (#107,
+                 * Rev1.01 §4.3.6 그림 4-6 single-frame commit). */
+                memset(&staging, 0, sizeof staging);
                 staging_active = true;
             } else if (!staging_active) {
                 /* A17: CONTINUE/END with no open cycle — NG with 0x0018 per
@@ -1576,21 +1594,17 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
             }
 
             uint16_t slot = (uint16_t)(e->list_number - 1);
-            if (clear_slot) {
-                memset(&staging.slots[slot], 0, sizeof staging.slots[slot]);
-                staging.present[slot] = 0;
-            } else {
-                staging.slots[slot] = *e;
-                staging.present[slot] = 1;
-            }
+            staging.slots[slot] = *e;
+            staging.present[slot] = 1;
 
             if (flag == OPC_LIST_BOUNDARY_END ||
                 flag == OPC_LIST_BOUNDARY_START_END) {
                 /* staging is guaranteed active here — a lone CONTINUE/END
-                 * already NG'd out above (A17), and 0x0003 seeded it just
-                 * above. Commit atomically (in memory); the shared persist
+                 * already NG'd out above (A17), and 0x0003 opened it just
+                 * above. Commit (in memory, candidate); the shared persist
                  * below writes it to NVRAM. A CONTINUE/END that FOLLOWS this
-                 * 0x0003 finds staging closed → START-less → 0x0018. */
+                 * 0x0003 finds staging closed → START-less → 0x0018. A START
+                 * that follows opens the next flow, again from empty. */
                 candidate = staging;
                 committed = true;
                 staging_active = false;
@@ -1598,22 +1612,22 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
             }
         }
         session_touch(st);
-        if (committed) {
+        if (result != OPC_RESULT_OK) {
+            /* NG: discard the flow and keep the stored list. Nothing was
+             * committed to memory (candidate is only a local) and nothing is
+             * queued for NVRAM; only the reserved store slot is returned. */
+            ip_flow_discard(st);
+            opc_store_async_cancel(st->store_async, reservation);
+        } else if (committed) {
             /* One NVRAM write per request, after the last commit — the final
              * in-memory list is what reaches disk either way (this also trims
              * the per-commit write churn noted in PERF-004). Only an all-OK
-             * request takes the deferred-ack path. When an entry already
-             * failed, the ack must carry that error now (malformed-frame
-             * corner), so the committed prefix is queued as a no-ack job: it
-             * owns capacity already, the sole worker writes it, and its
-             * completion sends no ack (a failure is only logged), with the
-             * existing power-loss durability boundary. */
+             * request gets here, so the ack is always the deferred one. */
             bool deferred = false;
             opc_store_outcome_t outcome = OPC_STORE_UNCHANGED;
-            bool no_ack = result != OPC_RESULT_OK;
-            int prc = persist_ip_list(st, ip, port, seq, reservation, no_ack,
+            int prc = persist_ip_list(st, ip, port, seq, reservation, false,
                                       &candidate, &deferred, &outcome);
-            if (prc != 0 && result == OPC_RESULT_OK) {
+            if (prc != 0) {
                 result = OPC_RESULT_NG; err = OPC_ERR_NVRAM;
             }
             if (deferred) {
@@ -1622,10 +1636,8 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
                 st->pending_ip_staging_active = staging_active;
                 st->pending_ip_staging_session_generation =
                     st->session_generation;
-                if (!no_ack) {
-                    *rlen = 0;   /* ack follows the NVRAM completion */
-                    return 0;
-                }
+                *rlen = 0;   /* ack follows the NVRAM completion */
+                return 0;
             } else if (outcome != OPC_STORE_UNCHANGED) {
                 st->ip_list = candidate;
                 st->ip_list_staging = staging;

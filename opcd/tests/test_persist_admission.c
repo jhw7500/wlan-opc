@@ -352,8 +352,9 @@ int main(void)
           file_equals(pw_path, old_pw, strlen(old_pw)),
           "queue-full SetPassword leaves memory and disk unchanged");
 
-    /* This request would commit entry 1, then discover invalid entry 2.  The
-     * full-store admission decision must precede even that partial mutation. */
+    /* Entry 1 closes a flow, then entry 2 is invalid (since #216 such a
+     * request commits nothing).  The full-store admission decision must
+     * precede any of that staging work. */
     opc_set_ip_config_list_req_t ipreq;
     memset(&ipreq, 0, sizeof ipreq);
     ipreq.entry_count = 2;
@@ -363,7 +364,7 @@ int main(void)
     ipreq.entries[0].ip_address = 0xc000020au;
     ipreq.entries[0].subnet_mask = 0xffffff00u;
     ipreq.entries[1].boundary_flag = OPC_LIST_BOUNDARY_START_END;
-    ipreq.entries[1].list_number = 0; /* fails only after entry 1 committed */
+    ipreq.entries[1].list_number = 0; /* fails after entry 1 closed its flow */
     ipreq.entries[1].ip_address = 0xc0000214u;
     ipreq.entries[1].subnet_mask = 0xffffff00u;
     flen = opc_set_ip_config_list_req_pack(frame, sizeof frame, 302, &ipreq);
