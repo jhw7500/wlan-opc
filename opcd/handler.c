@@ -339,7 +339,7 @@ static int persist_admit(opcd_state_t *st, opcd_persist_resource_t resource,
  * write errors remain deferred NVRAM NG; queue pressure cannot reach it. */
 static int persist_blob(opcd_state_t *st, const char *path,
                         const void *data, size_t len, mode_t mode,
-                        opcd_persist_resource_t resource, bool no_ack,
+                        opcd_persist_resource_t resource,
                         uint16_t req_id, uint32_t ip, uint16_t port,
                         uint16_t seq, int reservation, bool *deferred,
                         opc_store_outcome_t *outcome)
@@ -365,7 +365,7 @@ static int persist_blob(opcd_state_t *st, const char *path,
     struct timespec rx_ts;
     clock_gettime(CLOCK_MONOTONIC, &rx_ts);
     st->pending_acks[slot] = (opcd_pending_ack_t){
-        .in_use = true, .no_ack = no_ack, .resource = resource,
+        .in_use = true, .resource = resource,
         .req_id = req_id, .seq = seq,
         .client_ip = ip, .client_port = port, .rx_ts = rx_ts,
     };
@@ -379,7 +379,7 @@ static int persist_password(opcd_state_t *st, const char *candidate, size_t len,
                             opc_store_outcome_t *outcome)
 {
     return persist_blob(st, st->paths.password, candidate, len, 0600,
-                        OPCD_PERSIST_PASSWORD, false, OPC_REQ_SET_PASSWORD,
+                        OPCD_PERSIST_PASSWORD, OPC_REQ_SET_PASSWORD,
                         ip, port, seq, reservation, deferred, outcome);
 }
 
@@ -417,7 +417,7 @@ static int persist_radio(opcd_state_t *st, uint32_t ip, uint16_t port,
                          opc_store_outcome_t *outcome)
 {
     return persist_blob(st, st->paths.radio, &st->radio, sizeof st->radio, 0644,
-                        OPCD_PERSIST_RADIO, false, OPC_REQ_SET_RADIO_CONFIG,
+                        OPCD_PERSIST_RADIO, OPC_REQ_SET_RADIO_CONFIG,
                         ip, port, seq, reservation, deferred, outcome);
 }
 
@@ -607,7 +607,7 @@ int opcd_radio_conf_decode(const void *buf, size_t n, opc_set_radio_config_req_t
 /* The list is stored as the spec Figure 4-5 text (#194). Admission reserved
  * OPC_IPLIST_TEXT_MAX; the formatted text is never longer. */
 static int persist_ip_list(opcd_state_t *st, uint32_t ip, uint16_t port,
-                           uint16_t seq, int reservation, bool no_ack,
+                           uint16_t seq, int reservation,
                            const opcd_ip_list_t *candidate, bool *deferred,
                            opc_store_outcome_t *outcome)
 {
@@ -621,7 +621,7 @@ static int persist_ip_list(opcd_state_t *st, uint32_t ip, uint16_t port,
         return -1;
     }
     return persist_blob(st, st->paths.ip_list, text, (size_t)n, 0644,
-                        OPCD_PERSIST_IP_LIST, no_ack, OPC_REQ_SET_IP_CONFIG_LIST,
+                        OPCD_PERSIST_IP_LIST, OPC_REQ_SET_IP_CONFIG_LIST,
                         ip, port, seq, reservation, deferred, outcome);
 }
 
@@ -1631,7 +1631,7 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
              * async writer is unavailable (synchronous fallback: answered at once). */
             bool deferred = false;
             opc_store_outcome_t outcome = OPC_STORE_UNCHANGED;
-            int prc = persist_ip_list(st, ip, port, seq, reservation, false,
+            int prc = persist_ip_list(st, ip, port, seq, reservation,
                                       &candidate, &deferred, &outcome);
             if (prc != 0) {
                 result = OPC_RESULT_NG; err = OPC_ERR_NVRAM;
@@ -2554,7 +2554,7 @@ void opcd_store_async_on_ready(opcd_state_t *st)
             break;
         }
 
-        if (!pa->no_ack && rlen > 0 && st->udp_fd >= 0) {
+        if (rlen > 0 && st->udp_fd >= 0) {
             struct sockaddr_in dst = {0};
             dst.sin_family      = AF_INET;
             dst.sin_port        = htons(pa->client_port);

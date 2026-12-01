@@ -42,7 +42,7 @@ extern "C" {
  * sending the next request — it says nothing about how many jobs a request
  * leaves behind. A SetIpConfigList whose tail entry failed after an earlier
  * one committed used to answer NG immediately and still queue a no-ack write
- * (the no_ack argument of handler.c persist_ip_list). Back-to-back frames like
+ * (persist_ip_list's no_ack argument, removed in #221). Back-to-back frames like
  * that used to fill every slot; since #144 handler.c admits a persisted
  * resource (password, IP list, radio) only while it has no outstanding job
  * (persist_resource_busy), so they no longer pile up. Since #216 a
