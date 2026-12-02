@@ -446,6 +446,14 @@ static uint16_t do_change_ip(opcd_state_t *st, uint32_t cip, uint16_t slot)
     return ack.result;
 }
 
+/* #224: a GetDeviceInfo request that reaches its handler also publishes the
+ * side-channel snapshot to the fixed host path OPCD_SNAPSHOT_PATH (handler.c),
+ * so concurrent runs of this test may race on that file and its shared .tmp.
+ * No result here depends on it: the handler ignores the publish outcome, no
+ * test reads that path (test_snapshot uses its own directory), and a failed
+ * publish at most removes the .tmp and prints a stderr warning, while the
+ * stderr checks in this file only look for expected messages. */
+
 /* Dispatch GetDeviceInfo; return 0 and fill WLAN#1 (and optionally WLAN#2)
  * freq/channel from the ack. w2 pointers may be NULL when only WLAN#1 matters. */
 static int do_get_devinfo(opcd_state_t *st, uint32_t cip,

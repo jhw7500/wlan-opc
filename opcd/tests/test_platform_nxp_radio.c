@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -18,10 +19,16 @@
     if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return 1; } \
 } while (0)
 
-static char g_exec_log[128];
-static const char *g_cleanup_marker = "/tmp/test_platform_nxp_radio_cleanup";
-static const char *g_survivor_marker = "/tmp/test_platform_nxp_radio_survivor";
-static const char *g_helper_pid_marker = "/tmp/test_platform_nxp_radio_pid";
+/* #224: the exec log, the helper markers and the ChangeIpAddress fixtures live
+ * in a private run directory that main() creates and enters, so concurrent runs
+ * on one host do not share them.  These names and the fixture paths compiled
+ * into the NXP test object (tests/Makefile) are relative to that directory; the
+ * helper exec'd as /proc/self/exe inherits it as its working directory. */
+static char g_run_dir[] = "/tmp/test_platform_nxp_radio.XXXXXX";
+static const char *g_exec_log = "exec.log";
+static const char *g_cleanup_marker = "helper_cleanup";
+static const char *g_survivor_marker = "helper_survivor";
+static const char *g_helper_pid_marker = "helper_pid";
 
 static void timeout_helper_term(int sig)
 {
@@ -124,9 +131,9 @@ int __wrap_execv(const char *path, char *const argv[])
     _exit(0);
 }
 
-/* ChangeIpAddress fixture dir — must equal the -D path overrides given to
- * platform_nxp_test.o in tests/Makefile. */
-#define IPT_DIR     "/tmp/opcd_nxp_ip_test"
+/* ChangeIpAddress fixture dir, relative to the run directory — must equal the
+ * -D path overrides given to platform_nxp_relpath_test.o in tests/Makefile. */
+#define IPT_DIR     "ipt"
 #define IPT_CONF    IPT_DIR "/wpa_supplicant-mlan0.conf"
 #define IPT_MARKER  IPT_DIR "/changeip_essid.restore"
 #define IPT_DROPIN  IPT_DIR "/timesyncd.conf.d/opc-ntp.conf"
@@ -205,15 +212,41 @@ static int signal_masks_equal(const sigset_t *left, const sigset_t *right)
     return 1;
 }
 
+/* Best effort: remove name (relative to directory fd dfd) and, for a
+ * directory, everything below it.  Symlinks are removed, never followed. */
+static void remove_tree_at(int dfd, const char *name)
+{
+    int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) {
+        unlinkat(dfd, name, 0);
+        return;
+    }
+    DIR *dir = fdopendir(fd);
+    if (dir == NULL) {
+        close(fd);
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0)
+            remove_tree_at(dirfd(dir), ent->d_name);
+    }
+    closedir(dir);
+    unlinkat(dfd, name, AT_REMOVEDIR);
+}
+
 int main(int argc, char **argv)
 {
     if (getenv("OPCD_NXP_TIMEOUT_HELPER") != NULL)
         return run_timeout_helper();
     (void)argc;
     (void)argv;
-    snprintf(g_exec_log, sizeof g_exec_log, "/tmp/test_platform_nxp_radio_%ld.log",
-             (long)getpid());
-    unlink(g_exec_log);
+    /* #224: the timeout helper above runs in the run directory it inherits;
+     * the test itself makes a new one and enters it.  Only a passing run
+     * removes it, so a failed run leaves its exec log and captured stderr in
+     * /tmp/test_platform_nxp_radio.* for inspection. */
+    ASSERT(mkdtemp(g_run_dir) != NULL, "#224: run directory created");
+    ASSERT(chdir(g_run_dir) == 0, "#224: run directory entered");
 
     opcd_platform_register();
     const opcd_platform_ops_t *ops = opcd_platform();
@@ -780,6 +813,7 @@ int main(int argc, char **argv)
     unlink(g_cleanup_marker);
     unlink(g_survivor_marker);
     unlink(g_helper_pid_marker);
+    remove_tree_at(AT_FDCWD, g_run_dir);   /* #224: reached only when every check passed */
     puts("test_platform_nxp_radio: ok");
     return 0;
 }
