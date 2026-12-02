@@ -140,7 +140,8 @@
  * OPC_ERR_LOGIN_CONDITION (0x0002), matching the not-logged-in/0x0001 pairing.
  * proto-todo §DFK-2026-06-18 (에러2), A14. */
 #define OPC_ERR_LIST_SEQUENCE                 0x0018  /* SetIpConfigList: CONTINUE/END without prior
-                                                       * START (A17).
+                                                       * START (A17), or a List Boundary Flag outside
+                                                       * 0x0000..0x0003 (#220).
                                                        * FIXME: wire value unconfirmed — 0x0018 is the
                                                        * vendor-answer proposal; update when the formal
                                                        * confirmation arrives. */

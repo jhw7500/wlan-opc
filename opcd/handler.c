@@ -1581,6 +1581,15 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
                 break;
             }
             uint16_t flag = e->boundary_flag;
+            /* #220: a flag outside the four defined values is a List Boundary
+             * Flag violation — NG 0x0018 whether or not a flow is open. */
+            if (flag != OPC_LIST_BOUNDARY_START &&
+                flag != OPC_LIST_BOUNDARY_CONTINUE &&
+                flag != OPC_LIST_BOUNDARY_END &&
+                flag != OPC_LIST_BOUNDARY_START_END) {
+                result = OPC_RESULT_NG; err = OPC_ERR_LIST_SEQUENCE;
+                break;
+            }
             if (flag == OPC_LIST_BOUNDARY_START ||
                 flag == OPC_LIST_BOUNDARY_START_END) {
                 /* Fresh sequence: staging starts EMPTY, so the END commit

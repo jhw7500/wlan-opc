@@ -4683,6 +4683,71 @@ int main(void)
             if (tcli >= 0) close(tcli);
         }
 
+        /* #220: a List Boundary Flag outside 0x0000..0x0003 is a 0x0018
+         * violation whether or not a flow is open, and discards the flow like
+         * any other entry error. */
+        {
+            static char vf_before[OPC_IPLIST_TEXT_MAX + 1], vf_after[OPC_IPLIST_TEXT_MAX + 1];
+            const unsigned vcount = iplist_count_present(&st.ip_list);
+            memset(vf_before, 0, sizeof vf_before);
+            (void)opc_store_read_all(g_iplist_path, vf_before, sizeof vf_before - 1);
+
+            /* a: no flow open */
+            ASSERT(!st.ip_list_staging_active &&
+                   do_set_ip_list(&st, CIP, 70, 0x0004, 0xC0A80246) == OPC_RESULT_NG &&
+                   g_last_iplist_err == OPC_ERR_LIST_SEQUENCE,
+                   "#220 a: undefined flag with no flow -> 0x0018");
+
+            /* b: flow open — this used to be staged as a CONTINUE and answered OK */
+            ASSERT(do_set_ip_list(&st, CIP, 71, OPC_LIST_BOUNDARY_START, 0xC0A80247) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#220 b: START opens a flow");
+            ASSERT(do_set_ip_list(&st, CIP, 72, 0x0004, 0xC0A80248) == OPC_RESULT_NG &&
+                   g_last_iplist_err == OPC_ERR_LIST_SEQUENCE,
+                   "#220 b: undefined flag 0x0004 in an open flow -> 0x0018");
+            ASSERT(!st.ip_list_staging_active, "#220 b: the flow is discarded");
+            ASSERT(do_set_ip_list(&st, CIP, 73, OPC_LIST_BOUNDARY_END, 0xC0A80249) == OPC_RESULT_NG &&
+                   g_last_iplist_err == OPC_ERR_LIST_SEQUENCE,
+                   "#220 b: END after the discarded flow -> 0x0018");
+
+            /* c: the largest value, again in an open flow */
+            ASSERT(do_set_ip_list(&st, CIP, 71, OPC_LIST_BOUNDARY_START, 0xC0A80247) == OPC_RESULT_OK &&
+                   st.ip_list_staging_active, "#220 c: START opens a flow");
+            ASSERT(do_set_ip_list(&st, CIP, 72, 0xFFFF, 0xC0A80248) == OPC_RESULT_NG &&
+                   g_last_iplist_err == OPC_ERR_LIST_SEQUENCE && !st.ip_list_staging_active,
+                   "#220 c: undefined flag 0xFFFF -> 0x0018, flow discarded");
+
+            /* d: inside one request, after an entry that opened a flow */
+            {
+                opc_set_ip_config_list_req_t vq;
+                opc_set_ip_config_list_ack_t vack;
+                uint8_t vfr[OPC_FRAME_MAX], vrs[OPC_FRAME_MAX];
+                ssize_t vfn, vrl = 0;
+                memset(&vq, 0, sizeof vq);
+                memset(&vack, 0, sizeof vack);
+                vq.entry_count              = 2;
+                vq.entries[0].boundary_flag = OPC_LIST_BOUNDARY_START;
+                vq.entries[0].list_number   = 71;
+                vq.entries[0].ip_address    = 0xC0A80247;
+                vq.entries[0].subnet_mask   = 0xFFFFFF00u;
+                vq.entries[1].boundary_flag = 0x0004;
+                vq.entries[1].list_number   = 72;
+                vq.entries[1].ip_address    = 0xC0A80248;
+                vq.entries[1].subnet_mask   = 0xFFFFFF00u;
+                vfn = opc_set_ip_config_list_req_pack(vfr, sizeof vfr, 6, &vq);
+                ASSERT(vfn > 0 &&
+                       opcd_dispatch(&st, vfr, (size_t)vfn, CIP, 5000, vrs, sizeof vrs, &vrl) == 0 &&
+                       opc_set_ip_config_list_ack_unpack(vrs, (size_t)vrl, &vack) == 0 &&
+                       vack.result == OPC_RESULT_NG && vack.error_cause == OPC_ERR_LIST_SEQUENCE,
+                       "#220 d: START then an undefined flag in one request -> 0x0018");
+                ASSERT(!st.ip_list_staging_active, "#220 d: no flow is left open");
+            }
+
+            memset(vf_after, 0, sizeof vf_after);
+            (void)opc_store_read_all(g_iplist_path, vf_after, sizeof vf_after - 1);
+            ASSERT(iplist_count_present(&st.ip_list) == vcount && strcmp(vf_before, vf_after) == 0,
+                   "#220: stored list and file unchanged");
+        }
+
         /* ChangeIp reserved, slot dropped by a later replacement before Logout ->
          * not applied, logged */
         init_state(&st, OPC_PASSWORD_DEFAULT);
