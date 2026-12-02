@@ -193,6 +193,9 @@ $(TESTDIR)/%.o: %.c | $(TESTDIR)
 # reused $(OPCDOBJ)/*.o are covered by opcd/Makefile's own .d includes (the
 # top-level `check` always runs `make native` first).
 -include $(BINS:%=%.d)
+# platform_nxp_relpath_test.o is not named after a test binary, so its .d
+# needs its own include (#226).
+-include $(TESTDIR)/platform_nxp_relpath_test.d
 
 $(TESTDIR):
 	mkdir -p $(TESTDIR)
