@@ -311,7 +311,8 @@ int     opc_set_password_ack_unpack(const uint8_t *frame, size_t frame_len,
  * and the 그림 4-6 note requires "0x0003 수신 시 컨피그 기록 + 비휘발 기록", so
  * the handler seeds staging (like START) then commits + persists (like END) in
  * the one entry (#107). A CONTINUE/END that FOLLOWS a 0x0003 has no open cycle
- * and is a START-less sequence (0x0018), same as a lone CONTINUE/END. */
+ * and is a START-less sequence (0x0018), same as a lone CONTINUE/END.
+ * A flag outside these four values is a 0x0018 violation as well (#220). */
 #define OPC_LIST_BOUNDARY_START      0x0001
 #define OPC_LIST_BOUNDARY_CONTINUE   0x0000
 #define OPC_LIST_BOUNDARY_END        0x0002
