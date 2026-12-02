@@ -56,7 +56,7 @@ OPCD_OBJS_NXP_COMMON := $(OPCDOBJ)/json_util.o $(OPCDOBJ)/ntp_parse.o \
                         $(OPCDOBJ)/nl80211_parse.o $(OPCDOBJ)/chan_encode.o \
                         $(OPCDOBJ)/route_lookup.o $(OPCDOBJ)/essid_marker.o
 OPCD_OBJS_ESSIDMARK := $(OPCDOBJ)/essid_marker.o
-OPCD_OBJS_NXP_TEST  := $(TESTDIR)/platform_nxp_test.o $(OPCD_OBJS_NXP_COMMON)
+OPCD_OBJS_NXP_TEST  := $(TESTDIR)/platform_nxp_relpath_test.o $(OPCD_OBJS_NXP_COMMON)
 
 TESTS := test_inventory test_ntp_parse test_json_util test_snapshot test_handler test_persist_admission test_persist_failure \
          test_store_async test_store_atomic test_fault_probe test_nl80211_parse test_chan_encode \
@@ -89,16 +89,18 @@ $(TESTDIR)/test_persist_admission: $(TESTDIR)/test_persist_admission.o $(OPCD_OB
 
 # Exercise the real NXP radio apply path while replacing only execv(2), the
 # external target boundary.  The private object avoids mixing NXP and stub
-# registries in test_handler.
-$(TESTDIR)/platform_nxp_test.o: ../platform_nxp.c | $(TESTDIR)
+# registries in test_handler.  Its fixture paths are relative to the run
+# directory the test creates for itself, so concurrent runs do not share them
+# (#224).  make does not track these -D flags, hence the Makefile prerequisite.
+$(TESTDIR)/platform_nxp_relpath_test.o: ../platform_nxp.c Makefile | $(TESTDIR)
 	$(CC) $(CFLAGS) -DOPC_WLAN_APPLY_SH='"/proc/self/exe"' \
 		-DOPC_REBOOT_POLICY_SH='"/proc/self/exe"' \
 		-DOPC_RESET_SCRIPT_TIMEOUT_MS=400 \
 		-DOPC_STOP_SIGNAL_WAIT_MS=300 \
-		-DOPC_PATH_WPA_CONF_MLAN0='"/tmp/opcd_nxp_ip_test/wpa_supplicant-mlan0.conf"' \
-		-DOPC_PATH_ESSID_MARKER='"/tmp/opcd_nxp_ip_test/changeip_essid.restore"' \
-		-DOPC_NTP_DROPIN='"/tmp/opcd_nxp_ip_test/timesyncd.conf.d/opc-ntp.conf"' \
-		-DTIMESYNCD_CONF='"/tmp/opcd_nxp_ip_test/timesyncd.conf"' \
+		-DOPC_PATH_WPA_CONF_MLAN0='"ipt/wpa_supplicant-mlan0.conf"' \
+		-DOPC_PATH_ESSID_MARKER='"ipt/changeip_essid.restore"' \
+		-DOPC_NTP_DROPIN='"ipt/timesyncd.conf.d/opc-ntp.conf"' \
+		-DTIMESYNCD_CONF='"ipt/timesyncd.conf"' \
 		-MMD -MP -c $< -o $@
 
 $(TESTDIR)/test_platform_nxp_radio: $(TESTDIR)/test_platform_nxp_radio.o $(OPCD_OBJS_NXP_TEST) $(PROTODIR)/libopcproto.a
