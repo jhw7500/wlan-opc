@@ -140,10 +140,10 @@
  * OPC_ERR_LOGIN_CONDITION (0x0002), matching the not-logged-in/0x0001 pairing.
  * proto-todo §DFK-2026-06-18 (에러2), A14. */
 #define OPC_ERR_LIST_SEQUENCE                 0x0018  /* SetIpConfigList: CONTINUE/END without prior
-                                                       * START (A17), or a List Boundary Flag outside
-                                                       * 0x0000..0x0003 (#220).
-                                                       * Confirmed by spec Rev1.01 §4.3.6 (List
-                                                       * Boundary Flag condition violation). */
+                                                       * START (A17, spec Rev1.01 §4.3.6 List Boundary
+                                                       * Flag condition violation), or a List Boundary
+                                                       * Flag outside 0x0000..0x0003 (#220, agreed in
+                                                       * the 2026-12-04 reply). */
 #define OPC_ERR_IP_CHANGE_CLASH               0x0050  /* ChangeIpAddress: target subnet clashes with the
                                                        * OTHER management interface's live subnet — the
                                                        * connected-route conflict would sever the
