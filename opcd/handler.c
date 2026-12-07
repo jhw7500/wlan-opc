@@ -1600,8 +1600,8 @@ static int handle_set_ip_config_list(opcd_state_t *st, const uint8_t *frame, siz
                 memset(&staging, 0, sizeof staging);
                 staging_active = true;
             } else if (!staging_active) {
-                /* A17: CONTINUE/END with no open cycle — NG with 0x0018 per
-                 * the vendor answer (numeric value pending confirmation).
+                /* A17: CONTINUE/END with no open cycle — NG with 0x0018
+                 * (List Boundary Flag condition violation, Rev1.01 §4.3.6).
                  * The entry is not recorded and nothing reaches NVM. */
                 result = OPC_RESULT_NG; err = OPC_ERR_LIST_SEQUENCE;
                 break;

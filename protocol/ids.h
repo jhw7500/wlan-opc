@@ -142,9 +142,8 @@
 #define OPC_ERR_LIST_SEQUENCE                 0x0018  /* SetIpConfigList: CONTINUE/END without prior
                                                        * START (A17), or a List Boundary Flag outside
                                                        * 0x0000..0x0003 (#220).
-                                                       * FIXME: wire value unconfirmed — 0x0018 is the
-                                                       * vendor-answer proposal; update when the formal
-                                                       * confirmation arrives. */
+                                                       * Confirmed by spec Rev1.01 §4.3.6 (List
+                                                       * Boundary Flag condition violation). */
 #define OPC_ERR_IP_CHANGE_CLASH               0x0050  /* ChangeIpAddress: target subnet clashes with the
                                                        * OTHER management interface's live subnet — the
                                                        * connected-route conflict would sever the
