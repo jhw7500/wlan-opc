@@ -73,7 +73,7 @@
 | **wlan_id** Dual 구분 | indication에 wlan_id 필드 없어 **mlan1(idx≠0) 이벤트 드롭** → Dual WLAN#1/#2 구분 불가(잠정 mlan0) | #35 — dual 발행 정책 + 실 dual-radio HW | `opcd.c` on_platform_event |
 | Memory(0x0002) | ~~의도적 미발행(Disk I/O로 일원화)~~ → **전체 메모리 사용률로 판정해 발행**(#182). swapless 타깃이라 사양 정의(페이징)가 성립하지 않아 `(MemTotal−MemFree−Buffers−Cached−Slab)/MemTotal`(cpu.log MEM = `sar -r` %memused와 같은 식)로 대체, 진입 80 % / 해제 70 %. Cached에 tmpfs(Shmem)가 들어 있어 tmpfs로 찬 RAM은 사용량에서 빠진다(cpu.log 기준과 맞춘 대가) | 발주처 합의 대기(대체 기준·임계값) | `fault_probe.c`, `indication.c` |
 | capability 비트 | `device_info.json` 정적값(전부 1=추정) vs silicon 실광고 미검증 | #35 — 고객사 문의 | `inventory.c` |
-| 0x0018 / gateway | 0x0018(비정상 boundary NG) 벤더 확정 대기 / gateway는 #27의 미적용 결정이 #162(2026-10-17)로 **대체되어 휘발 적용** | #35(A17) / #27(확정) | `handler.c`, `platform_nxp.c:886-889` |
+| 0x0018 / gateway | 0x0018(비정상 boundary NG)은 Rev1.01 §4.3.6 "List Boundary Flag 조건 위반"으로 **확정**(#35 종결, 2026-12-04 발주처 회신도 이의 없음) / gateway는 #27의 미적용 결정이 #162(2026-10-17)로 **대체되어 휘발 적용** | #35(A17) / #27(확정) | `handler.c`, `platform_nxp.c:886-889` |
 | ~~**G11** device-info FREQ/CH~~ | **Rev1.01 §4.3.4로 확정(2026-08-06): 접속 시 주파수(접속값), 미접속 0xFFFF** → #103에서 출하 기본 `live`로 전환, `config`(Rev1.00 해석)·`auto`는 옵션 유지 | 종결 (#103, 2026-09-04) | `freq_source.{c,h}`, `handler.c`(select_devinfo_freq_ch) |
 
 ---
