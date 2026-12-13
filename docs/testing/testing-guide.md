@@ -700,7 +700,7 @@ Network(0x0004) 사용률은 무선 인터페이스가 쓰는 **채널의 점유
 - 파일이 없거나 `survey_in_use` 섹션·값(`mono_ms` 포함)이 없으면 그 표본은 **판정 불가**다. 진입도 해제도 아니며 래치를 유지하고, 다음에 읽히는 표본은 기준값만 다시 잡는다.
 - 카운터는 연결(재연결·로밍)마다 0 부터 다시 센다. 그래서 두 값 중 하나라도 줄었거나, Δactive 나 Δmono 가 0 이거나(logger 정지), Δactive 가 Δmono 와 0.5초(`OPCD_FAULT_NET_CLOCK_SLACK_MS`)를 넘게 어긋나면 그 표본도 판정 불가로 두고 새 값을 기준으로 삼는다. 0 % 로 취급해 해제하지 않는다.
 - 마지막 조건은 벽시계 스텝을 잡는다. moal 은 active 시간을 CLOCK_REALTIME 으로 재고 busy 는 펌웨어 airtime 이라, 측정 창 안에서 시계가 바뀌면 비율이 틀어진다(예: 10초 창에서 2.5초 뒤로 → busy 6000/active 7500 = 거짓 80% 진입). 그래서 opcd 자신의 경과 시간이 아니라 logger 가 찍은 단조 시각 `mono_ms` 와 대조한다.
-- 연결 중(`link` 섹션 있음)인데 `survey_in_use` 가 없는 표본이 6번(`OPCD_FAULT_NET_MISSING_LOG_SAMPLES`) 쌓이면 펌웨어가 채널 busy 시간(CCA)을 내지 않을 수 있다는 진단을 stderr 에 1줄 남긴다. 정상 표본을 한 번 읽으면 다시 남길 수 있다.
+- 연결 중(`link` 섹션 있음)인데 `survey_in_use` 가 없는 표본이 6번(`OPCD_FAULT_NET_MISSING_LOG_SAMPLES`) 쌓이면 진단을 stderr 에 1줄 남긴다. 드라이버는 마지막 스캔 결과에 운용 채널이 있을 때만 그 survey 행을 만들기 때문에, 다른 채널만 스캔하면 행이 빠진다(wlan-package#580). 그래서 이 줄은 스캔을 원인으로 적고 펌웨어 미지원으로 단정하지 않는다. 행이 있을 때는 펌웨어가 busy 시간을 낸다. 정상 표본을 한 번 읽으면 다시 남길 수 있다.
 - 로컬 재현은 `opcd/tests/test_fault_probe.c` 10f·12 블록(합성 link.json) 참조.
 
 ### ErrorCause (protocol/ids.h) — `0x0010`은 다의(ARCH-001)

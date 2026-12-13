@@ -352,12 +352,17 @@ void opcd_fault_probe_reset_latch(opcd_fault_probe_t *p)
  * UNKNOWN, like any other unreadable source.
  *
  * A station that IS associated (link.address present — the association test
- * the platform readers use) yet keeps arriving without the section most likely
- * runs firmware that does not report the channel busy time, and the resource
- * would stay unknown without a word. Say so ONCE, after
- * OPCD_FAULT_NET_MISSING_LOG_SAMPLES such samples rather than the first — a
- * periodic scan can hide the row for a moment. Only a good read re-arms it;
- * an unassociated or unreadable sample neither counts nor re-arms. */
+ * the platform readers use) yet keeps arriving without the section would leave
+ * the resource unknown without a word. Say so ONCE, after
+ * OPCD_FAULT_NET_MISSING_LOG_SAMPLES such samples rather than the first. The
+ * driver builds the operating channel's survey row only while its last scan
+ * results include that channel, so any scan of other channels hides the row
+ * until a scan covers it again — for one scan only, or for as long as a
+ * background scan keeps to a frequency list without the operating channel
+ * (wlan-package#580). The line names that cause and does not blame the
+ * firmware, which does report the busy time when the row exists. Only a good
+ * read re-arms it; an unassociated or unreadable sample neither counts nor
+ * re-arms. */
 static int read_net_survey(opcd_fault_probe_t *p, uint64_t *active_ms,
                            uint64_t *busy_ms, uint64_t *mono_ms)
 {
@@ -380,9 +385,10 @@ static int read_net_survey(opcd_fault_probe_t *p, uint64_t *active_ms,
             ++p->net_missing == OPCD_FAULT_NET_MISSING_LOG_SAMPLES)
             fprintf(stderr, "opcd: fault probe: %s has had no usable operating-"
                             "channel survey (survey_in_use) for %u samples while "
-                            "associated — the firmware may not report the channel "
-                            "busy time (CCA); Network congestion stays unknown "
-                            "(#192)\n",
+                            "associated — the driver reports that row only while its "
+                            "last scan results include the operating channel, so a "
+                            "scan of other channels hides it; Network congestion "
+                            "stays unknown (#192)\n",
                     p->net_link_json, (unsigned)OPCD_FAULT_NET_MISSING_LOG_SAMPLES);
     }
     free(json);
