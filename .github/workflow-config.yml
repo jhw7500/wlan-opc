@@ -48,6 +48,7 @@ workflows:
 
   claude-code-review:
     enabled: true
+    auto: true
     model: "claude-fable-5-2"
     description: "Claude automatic PR review"
 
