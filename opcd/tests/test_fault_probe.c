@@ -871,14 +871,16 @@ int main(void)
            "net/readfail: a real drop after recovery is the clear");
 
     /* 12c. Associated (link section present) yet no survey_in_use, sample after
-     *      sample: the firmware is probably not reporting the channel busy
-     *      time. ONE stderr line after OPCD_FAULT_NET_MISSING_LOG_SAMPLES (6)
-     *      such samples — none before (a scan can hide the row for a moment),
-     *      no repeat after; a good read re-arms it. A station that is not
-     *      associated has no operating channel and never counts. */
+     *      sample: the driver's last scan did not include the operating
+     *      channel, so it has no survey row for it (wlan-package#580). ONE
+     *      stderr line after OPCD_FAULT_NET_MISSING_LOG_SAMPLES (6) such
+     *      samples — none before (a scan can hide the row for a moment), no
+     *      repeat after; a good read re-arms it. The line names the scan and
+     *      does not blame the firmware. A station that is not associated has
+     *      no operating channel and never counts. */
     {
         const char *diag = "no usable operating-channel survey";
-        int n_unassoc, n_5, n_6, n_9, n_rearm;
+        int n_unassoc, n_5, n_6, n_9, n_rearm, n_scan, n_fw;
         opcd_fault_probe_init(&p);
         snprintf(p.path_proc_stat, sizeof p.path_proc_stat, "%s/none", d);
         snprintf(p.path_diskstats, sizeof p.path_diskstats, "%s/none", d);
@@ -900,6 +902,8 @@ int main(void)
         write_link_json(flink, true, -1, 0, 0);
         for (int i = 0; i < 6; i++) (void)opcd_fault_probe_sample(&p, &r);
         n_rearm = count_lines(errf, diag);
+        n_scan = count_lines(errf, "last scan results include the operating channel");
+        n_fw = count_lines(errf, "firmware");
         stderr_restore(saved);
         ASSERT(n_unassoc == 0,
                "net/diag: an unassociated station without survey_in_use never logs");
@@ -910,6 +914,8 @@ int main(void)
         ASSERT(n_9 == 1, "net/diag: further missing samples do not repeat it");
         ASSERT(n_rearm == 2,
                "net/diag: a good read re-arms it — 6 more missing samples log again");
+        ASSERT(n_scan == 2 && n_fw == 0,
+               "net/diag: the line names the scan cause and does not blame the firmware");
     }
 
     unlink(fstat); unlink(fdisk); unlink(flink); unlink(errf);
